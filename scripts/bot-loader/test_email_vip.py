@@ -10,7 +10,7 @@ class TestEmailVIP(unittest.TestCase):
                     "label": "Pat",
                     "vip": True,
                     "confirmed": True,
-                    "addresses": ["pat.demo@gmail.com"]
+                    "addresses": ["fictional.demo.user0002@gmail.com"]
                 },
                 "quinn": {
                     "label": "Quinn",
@@ -32,7 +32,7 @@ class TestEmailVIP(unittest.TestCase):
         msg = {
             "gmail_id": "18c0000000000001",
             "internal_date_ms": 1234567890,
-            "from": "Pat <patdemo@gmail.com>",
+            "from": "Pat <fictionaldemouser0002@gmail.com>",
             "labels": ["INBOX"]
         }
         result, error = classify_message(msg, addr_map, vip_keys)
@@ -45,7 +45,7 @@ class TestEmailVIP(unittest.TestCase):
         msg = {
             "gmail_id": "18c0000000000001",
             "internal_date_ms": 1234567890,
-            "from": "Pat <PAT.DEMO@GMAIL.COM>",
+            "from": "Pat <FICTIONAL.DEMO.USER0002@GMAIL.COM>",
             "labels": ["INBOX"]
         }
         result, error = classify_message(msg, addr_map, vip_keys)
@@ -58,7 +58,7 @@ class TestEmailVIP(unittest.TestCase):
         msg = {
             "gmail_id": "18c0000000000001",
             "internal_date_ms": 1234567890,
-            "from": "Pat <p.a.t.demo@gmail.com>",
+            "from": "Pat <f.i.c.t.i.o.n.a.l.demo.user0002@gmail.com>",
             "labels": ["INBOX"]
         }
         result, error = classify_message(msg, addr_map, vip_keys)

@@ -220,11 +220,11 @@ def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock
         
         watermark = read_watermark(inbox_dir)
         if watermark:
-            old_newest = watermark["newest"][0]
-            old_oldest = watermark["oldest"][0]
+            old_newest = list(watermark["newest"])
+            old_oldest = list(watermark["oldest"])
         else:
-            old_newest = -1
-            old_oldest = float('inf')
+            old_newest = None
+            old_oldest = None
             
         address_map, unconfirmed_keys, vip_keys = build_matcher(senders)
         
@@ -234,8 +234,8 @@ def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock
         duplicates = 0
         stopped = False
         
-        newest_ms = -1
-        oldest_ms = float('inf')
+        newest = None  # [ms, gmail_id] pairs, so the stored id always matches its timestamp
+        oldest = None
         
         for i in range(0, len(sorted_messages), EMAIL_BATCH):
             batch = sorted_messages[i:i + EMAIL_BATCH]
@@ -259,21 +259,20 @@ def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock
                     
                     # Update newest/oldest tracking
                     ms = record["internal_date_ms"]
-                    newest_ms = max(newest_ms, ms)
-                    oldest_ms = min(oldest_ms, ms)
+                    pair = [ms, record["gmail_id"]]
+                    newest = max(newest or pair, pair)
+                    oldest = min(oldest or pair, pair)
                 else:
                     duplicates += 1
                     
         if written > 0:
             # Merge with existing watermark
-            if old_newest != -1:
-                newest_ms = max(newest_ms, old_newest)
-            if old_oldest != float('inf'):
-                oldest_ms = min(oldest_ms, old_oldest)
+            newest = max(newest, old_newest) if old_newest else newest
+            oldest = min(oldest, old_oldest) if old_oldest else oldest
                 
             watermark_data = {
-                "newest": [newest_ms, sorted_messages[0]["gmail_id"] if sorted_messages else ""],
-                "oldest": [oldest_ms, sorted_messages[-1]["gmail_id"] if sorted_messages else ""]
+                "newest": newest,
+                "oldest": oldest
             }
             
             # Write watermark

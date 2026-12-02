@@ -312,7 +312,7 @@ class TestExportV2(unittest.TestCase):
                 "senders": {
                     "pat": {
                         "label": "Pat Example",
-                        "addresses": ["pat.demo@" + "gmail.com"],
+                        "addresses": ["fictional.demo.user0002@" + "gmail.com"],
                         "vip": True
                     },
                     "quinn": {
@@ -400,7 +400,7 @@ class TestExportV2(unittest.TestCase):
                 "senders": {
                     "pat": {
                         "label": "Pat Example",
-                        "addresses": ["pat.demo@" + "gmail.com"],
+                        "addresses": ["fictional.demo.user0002@" + "gmail.com"],
                         "vip": True
                     },
                     "quinn": {

@@ -20,8 +20,8 @@ from email_collect import (
 
 class TestEmailCollect(unittest.TestCase):
     def test_normalize_address(self):
-        self.assertEqual(normalize_address("Bob.Doe@Gmail.com"), "bobdoe@gmail.com")
-        self.assertEqual(normalize_address("B.o.b.D.o.e@gmail.com"), "bobdoe@gmail.com")
+        self.assertEqual(normalize_address("Fictional.Demo.User0001@Gmail.com"), "fictionaldemouser0001@gmail.com")
+        self.assertEqual(normalize_address("f.ictionaldemouser0001@gmail.com"), "fictionaldemouser0001@gmail.com")
         self.assertEqual(normalize_address("Ann <ANN@Example.org>"), "ann@example.org")
         self.assertEqual(normalize_address("a.b@example.org"), "a.b@example.org")
         self.assertIsNone(normalize_address("invalid"))
@@ -174,6 +174,19 @@ class TestEmailCollect(unittest.TestCase):
             report = collect(inbox_dir, messages, senders, "incremental", lock_path, now_fn=lambda: mock_now)
             self.assertEqual(report["written"], 1)
                         
+    def test_watermark_ids_match_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            inbox = os.path.join(tmpdir, "inbox")
+            msgs = [{"gmail_id": g, "thread_id": "t", "internal_date_ms": ms, "from": "Ann <ann@example.org>", "labels": []}
+                    for g, ms in (("18c00000000000a1", 3000), ("18c00000000000ff", 1000), ("18c0000000000001", 2000))]
+            senders = {"version": 1, "senders": {"ann": {"addresses": ["ann@example.org"], "confirmed": True}}}
+            now = datetime.datetime(2026, 12, 2, 10, 0, 0, tzinfo=datetime.timezone.utc)
+            collect(inbox, msgs, senders, "incremental", os.path.join(tmpdir, "lock"), now_fn=lambda: now)
+            self.assertEqual(read_watermark(inbox), {"newest": [3000, "18c00000000000a1"], "oldest": [1000, "18c00000000000ff"]})
+            older = [dict(msgs[0], gmail_id="18c00000000000b2", internal_date_ms=500)]
+            collect(inbox, older, senders, "incremental", os.path.join(tmpdir, "lock"), now_fn=lambda: now)
+            self.assertEqual(read_watermark(inbox), {"newest": [3000, "18c00000000000a1"], "oldest": [500, "18c00000000000b2"]})
+
     def test_main(self):
         # This is a basic test to ensure the main function can be called
         with tempfile.TemporaryDirectory() as tmpdir:
