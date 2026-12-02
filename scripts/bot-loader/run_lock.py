@@ -9,7 +9,6 @@ from dataclasses import dataclass
 ZONE = ZoneInfo("America/New_York")
 STALE_GRACE = timedelta(minutes=15)
 MIN_REMAINING = timedelta(hours=2, minutes=30)
-UNREADABLE_MAX_AGE_S = 24 * 3600 + 15 * 60  # the longest legal run is a catch-up (start >= 03:45, stop <= next 02:45, under 24 h) plus the 15 min grace
 
 
 def stop_instant(start: datetime) -> datetime:
@@ -100,18 +99,12 @@ def read_lock(path: str) -> dict | None:
 def classify(data, mtime, now, pid_alive_fn=None) -> str:
     if not isinstance(data, dict) or not isinstance(data.get("pid"), int) or "stop_utc" not in data:
         # Unreadable
-        if now.timestamp() > mtime + UNREADABLE_MAX_AGE_S:
-            return "unreadable_stale"
-        else:
-            return "unreadable_held"
+        return "unreadable"
 
     try:
         holder_stop_utc = datetime.fromisoformat(data["stop_utc"].replace("Z", "+00:00"))
     except (ValueError, TypeError):
-        if now.timestamp() > mtime + UNREADABLE_MAX_AGE_S:
-            return "unreadable_stale"
-        else:
-            return "unreadable_held"
+        return "unreadable"
 
     holder_pid = data.get("pid")
     holder_start_ticks = data.get("pid_start")
@@ -151,7 +144,12 @@ def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None,
                 except OSError:
                     continue          # vanished between create and stat: retry
                 c = classify(data, mtime, now)
-                if c in ("dead", "unreadable_stale"):
+                if c == "unreadable":
+                    log("lock_clear reason=unreadable")
+                    try: os.unlink(path)
+                    except FileNotFoundError: pass
+                    continue
+                if c == "dead":
                     log(f"lock: cleared stale lock ({c}); proceeding with {kind}")
                     try: os.unlink(path)
                     except FileNotFoundError: pass
@@ -239,3 +237,4 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+

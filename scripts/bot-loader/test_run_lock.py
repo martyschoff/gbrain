@@ -2,7 +2,6 @@ import json
 import unittest
 import tempfile
 import os
-import time
 import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
@@ -195,12 +194,7 @@ class TestRunLock(unittest.TestCase):
         with open(self.lock_path, "w") as f:
             f.write("invalid json")
         
-        # 70 s old: still treated as held (no 60 s file-age rule)
-        os.utime(self.lock_path, (time.time() - 70, time.time() - 70))
-        self.assertIsNone(run_lock.acquire(self.lock_path, "test", stop_utc))
-        # Older than UNREADABLE_MAX_AGE_S: cleared and acquired
-        old_time = time.time() - run_lock.UNREADABLE_MAX_AGE_S - 70
-        os.utime(self.lock_path, (old_time, old_time))
+        # Crash residue (unreadable lock) is cleared immediately under the guard
         lock = run_lock.acquire(self.lock_path, "test", stop_utc)
         self.assertIsNotNone(lock)
         run_lock.release(lock)

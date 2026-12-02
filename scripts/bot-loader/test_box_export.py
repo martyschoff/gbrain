@@ -3,7 +3,7 @@ import tempfile
 import os
 import json
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock
 import importlib.util
 import io
@@ -418,8 +418,9 @@ class TestBoxExport(unittest.TestCase):
         # Pre-create a lock file
         lock_path = os.path.join(cfg["export_home"], "locks", "testaccount.lock")
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-        with open(lock_path, "w") as f:
-            f.write("locked")
+        stop = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        with open(lock_path, "w") as f:  # live holder (this process), stop in 1 h
+            json.dump({"pid": os.getpid(), "pid_start": None, "kind": "snapshot", "start_utc": stop, "stop_utc": stop}, f)
         
         f = io.StringIO()
         with redirect_stderr(f):

@@ -14,6 +14,19 @@ INDEX_COLUMNS = ["date","direction","sender_key","thread_id","gmail_id","project
 class EmailStopReached(Exception):
     pass
 
+class _StopClient:
+    def __init__(self, inner, stop_check):
+        self._inner = inner
+        self._stop_check = stop_check
+    
+    def ask(self, prompt):
+        if self._stop_check():
+            raise EmailStopReached()
+        return self._inner.ask(prompt)
+    
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
 def load_inbox(inbox_dir: str) -> list[dict]:
     if not os.path.exists(inbox_dir):
         return []
@@ -91,6 +104,9 @@ def digest_email(records, projects, gh_owner, client, cache, stop_check=None) ->
     if 'unassigned' not in project_order:
         project_order.append('unassigned')
     
+    if stop_check is not None:
+        client = _StopClient(client, stop_check)
+    
     for slug in project_order:
         if slug not in project_records:
             continue
@@ -124,6 +140,8 @@ def digest_email(records, projects, gh_owner, client, cache, stop_check=None) ->
             raise EmailStopReached()
             
         for chunk in pack_chunks(items, len(map_prompt(slug, []))):
+            if stop_check is not None and stop_check():
+                raise EmailStopReached()
             result = run_map(client, cache, "email", slug, chunk)
             if result is None:
                 calls_failed += 1
@@ -364,3 +382,4 @@ def vip_senders_json(senders: dict) -> bytes:
             })
     
     return json.dumps(result, indent=2, sort_keys=True).encode('utf-8') + b'\n'
+
