@@ -195,11 +195,12 @@ class TestRunLock(unittest.TestCase):
         with open(self.lock_path, "w") as f:
             f.write("invalid json")
         
-        # Set mtime to be older than 60s
-        old_time = time.time() - 70
+        # 70 s old: still treated as held (no 60 s file-age rule)
+        os.utime(self.lock_path, (time.time() - 70, time.time() - 70))
+        self.assertIsNone(run_lock.acquire(self.lock_path, "test", stop_utc))
+        # Older than UNREADABLE_MAX_AGE_S: cleared and acquired
+        old_time = time.time() - run_lock.UNREADABLE_MAX_AGE_S - 70
         os.utime(self.lock_path, (old_time, old_time))
-        
-        # Acquire should clear it and retry
         lock = run_lock.acquire(self.lock_path, "test", stop_utc)
         self.assertIsNotNone(lock)
         run_lock.release(lock)
@@ -233,8 +234,6 @@ class TestRunLock(unittest.TestCase):
 
     def test_cli(self):
         # Test acquire returns 0
-        now = datetime.now(timezone.utc)
-        stop_utc = now + timedelta(seconds=10)
         
         result = run_lock.main([
             "acquire",

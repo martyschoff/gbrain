@@ -1,18 +1,16 @@
 import os
 import sys
 import json
-import time
-import errno
 import fcntl
-import subprocess
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass
-from typing import Optional, List
 
 ZONE = ZoneInfo("America/New_York")
 STALE_GRACE = timedelta(minutes=15)
 MIN_REMAINING = timedelta(hours=2, minutes=30)
+UNREADABLE_MAX_AGE_S = 24 * 3600 + 15 * 60  # the longest legal run is a catch-up (start >= 03:45, stop <= next 02:45, under 24 h) plus the 15 min grace
+
 
 def stop_instant(start: datetime) -> datetime:
     if start.tzinfo is None:
@@ -35,6 +33,7 @@ def stop_instant(start: datetime) -> datetime:
     
     raise RuntimeError("No stop instant found")
 
+
 def catchup_refusal(start: datetime, stop: datetime) -> str | None:
     local = start.astimezone(ZONE)
     t = local.time()
@@ -49,6 +48,7 @@ def catchup_refusal(start: datetime, stop: datetime) -> str | None:
     
     return None
 
+
 def process_start_ticks(pid: int) -> int | None:
     try:
         with open(f"/proc/{pid}/stat", "r") as f:
@@ -58,6 +58,7 @@ def process_start_ticks(pid: int) -> int | None:
     except (FileNotFoundError, ValueError, IndexError):
         pass
     return None
+
 
 def pid_alive(pid: int, start_ticks: int | None) -> bool:
     if pid <= 0:
@@ -78,6 +79,7 @@ def pid_alive(pid: int, start_ticks: int | None) -> bool:
     
     return True
 
+
 @dataclass
 class Lock:
     path: str
@@ -86,12 +88,43 @@ class Lock:
     start_utc: datetime
     stop_utc: datetime
 
+
 def read_lock(path: str) -> dict | None:
     try:
         with open(path, "r") as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (FileNotFoundError, json.JSONDecodeError, OSError, UnicodeDecodeError):
         return None
+
+
+def classify(data, mtime, now, pid_alive_fn=None) -> str:
+    if not isinstance(data, dict) or not isinstance(data.get("pid"), int) or "stop_utc" not in data:
+        # Unreadable
+        if now.timestamp() > mtime + UNREADABLE_MAX_AGE_S:
+            return "unreadable_stale"
+        else:
+            return "unreadable_held"
+
+    try:
+        holder_stop_utc = datetime.fromisoformat(data["stop_utc"].replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        if now.timestamp() > mtime + UNREADABLE_MAX_AGE_S:
+            return "unreadable_stale"
+        else:
+            return "unreadable_held"
+
+    holder_pid = data.get("pid")
+    holder_start_ticks = data.get("pid_start")
+
+    pid_alive_fn = pid_alive_fn or pid_alive
+    if not pid_alive_fn(holder_pid, holder_start_ticks):
+        return "dead"
+    
+    if now > holder_stop_utc + STALE_GRACE:
+        return "hung"
+    
+    return "held"
+
 
 def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None, now: datetime | None = None, log=None) -> Lock | None:
     if log is None:
@@ -104,9 +137,32 @@ def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None,
         pid = os.getpid()
     
     os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
-    for attempt in range(3):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    
+    guard_fd = os.open(path + ".guard", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(guard_fd, fcntl.LOCK_EX)
+        for attempt in range(3):
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                data = read_lock(path)
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    continue          # vanished between create and stat: retry
+                c = classify(data, mtime, now)
+                if c in ("dead", "unreadable_stale"):
+                    log(f"lock: cleared stale lock ({c}); proceeding with {kind}")
+                    try: os.unlink(path)
+                    except FileNotFoundError: pass
+                    continue
+                if c == "hung":
+                    log(f"lock: {data.get('kind')} pid alive past stop+15m (hung); not killed; skipping {kind} tonight")
+                    return None
+                holder = data.get("kind") if isinstance(data, dict) else "unreadable lock"
+                log(f"lock: held by {holder}; skipping {kind}")
+                return None
+            # write lock JSON {pid, pid_start: process_start_ticks(pid), kind, start_utc, stop_utc} to fd, fsync, close
             lock_data = {
                 "pid": pid,
                 "pid_start": process_start_ticks(pid),
@@ -117,46 +173,11 @@ def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None,
             os.write(fd, json.dumps(lock_data).encode())
             os.fsync(fd)
             os.close(fd)
-            
             return Lock(path=path, pid=pid, kind=kind, start_utc=now, stop_utc=stop_utc)
-        except FileExistsError:
-            data = read_lock(path)
-            if not isinstance(data, dict) or "stop_utc" not in data:
-                # Unreadable/corrupt lock
-                try:
-                    mtime = os.path.getmtime(path)
-                    if now.timestamp() - mtime > 60:
-                        log("lock: cleared unreadable lock")
-                        os.unlink(path)
-                        continue
-                    else:
-                        log(f"lock: held (unreadable, recent); skipping {kind}")
-                        return None
-                except OSError:
-                    log(f"lock: held (unreadable, recent); skipping {kind}")
-                    return None
-            
-            holder_pid = data.get("pid")
-            holder_start_ticks = data.get("pid_start")
-            
-            if not pid_alive(holder_pid, holder_start_ticks):
-                log(f"lock: cleared stale lock from dead {data['kind']}")
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-                continue
-            
-            holder_stop_utc = datetime.fromisoformat(data["stop_utc"].replace("Z", "+00:00"))
-            
-            if now > holder_stop_utc + STALE_GRACE:
-                log(f"lock: {data['kind']} pid alive past stop+15m (hung); not killed; skipping {kind} tonight")
-                return None
-            
-            log(f"lock: held by {data['kind']}; skipping {kind}")
-            return None
-    
-    raise RuntimeError("Failed to acquire lock after 3 attempts")
+        raise RuntimeError("Failed to acquire lock after 3 attempts")
+    finally:
+        os.close(guard_fd)   # never unlink the guard file
+
 
 def release(lock: Lock) -> bool:
     data = read_lock(lock.path)
@@ -169,7 +190,7 @@ def release(lock: Lock) -> bool:
     except OSError:
         return False
 
-def main(argv: List[str]) -> int:
+def main(argv: list[str]) -> int:
     if len(argv) < 1:
         print("Usage: run_lock.py acquire|release|stop-instant [args]", file=sys.stderr)
         return 2
