@@ -9,6 +9,7 @@ from collections import defaultdict
 
 from line_drop import apply_line_drop
 from run_lock import ZONE, stop_instant, catchup_refusal, acquire, release
+import run_log
 
 EMAIL_BATCH = 100
 GMAIL_ID = re.compile(r"^[0-9a-f]{8,32}$")
@@ -182,14 +183,37 @@ def incremental_queries(watermark: dict | None, address_map: dict[str, str]) -> 
     
     return {"after_epoch_s": after_s, "queries": queries}
 
-def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock_path: str, *, now_fn=None, log=None) -> dict:
+def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock_path: str, *, now_fn=None, log=None, run_log_path: str | None = None, account: str = "") -> dict:
     if now_fn is None:
         now_fn = lambda: datetime.datetime.now(datetime.timezone.utc)
     if log is None:
         log = lambda msg: print(msg, file=sys.stderr)
         
     now = now_fn()
-    
+    _rl_start = run_log.now_et(now)
+
+    def _rl(report):
+        if not run_log_path:
+            return
+        if "refused" in report:
+            status, reason, added, skipped = "refused", "catchup_window", 0, 0
+        elif report.get("skipped"):
+            status, reason, added, skipped = "skipped", "lock_held", 0, 0
+        elif report.get("stopped"):
+            status, reason = "stopped", "stop_reached"
+            added = int(report.get("written") or 0)
+            skipped = int(report.get("duplicates") or 0) + sum((report.get("excluded") or {}).values())
+        else:
+            status, reason = "ok", ""
+            added = int(report.get("written") or 0)
+            skipped = int(report.get("duplicates") or 0) + sum((report.get("excluded") or {}).values())
+        rec = {"start": _rl_start, "end": run_log.now_et(), "account": account,
+               "mode": "email-incremental" if mode == "incremental" else "email-backfill",
+               "status": status, "added": added, "updated": 0, "skipped": skipped, "writer": "collector"}
+        if reason:
+            rec["reason"] = reason
+        run_log.append_run(run_log_path, rec)
+
     if mode == "incremental":
         local = now.astimezone(ZONE)
         cand = datetime.datetime(local.year, local.month, local.day, 1, 0, tzinfo=ZONE)
@@ -202,14 +226,18 @@ def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock
         refusal = catchup_refusal(now, stop)
         if refusal:
             log(f"email: backfill refused ({refusal})")
-            return {"mode": mode, "refused": refusal}
+            _rep = {"mode": mode, "refused": refusal}
+            _rl(_rep)
+            return _rep
     else:
         raise ValueError("mode must be 'incremental' or 'backfill'")
         
     lock = acquire(lock_path, f"email-{mode}", stop, now=now)
     if not lock:
         log("email: lock held; skipping")
-        return {"mode": mode, "skipped": "lock"}
+        _rep = {"mode": mode, "skipped": "lock"}
+        _rl(_rep)
+        return _rep
         
     try:
         os.makedirs(inbox_dir, 0o700, exist_ok=True)
@@ -310,6 +338,7 @@ def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock
             os.unlink(tmp_path)
             raise
             
+        _rl(report)
         return report
     finally:
         release(lock)

@@ -30,6 +30,7 @@ from secret_rules import secret_content, secret_name
 from line_drop import apply_line_drop, has_content_hit, scan_tree
 from vip_export import VIP_EXPORT_PATH
 import run_lock
+import run_log
 import export_v2
 import chat_digest
 import email_digest
@@ -371,11 +372,15 @@ def build_bot(bot_id, root, account, stamp, extra_files=None, extra_meta=None):
 
 def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
     stamp = ny_stamp()
+    _start = run_log.now_et()
+    def _rl(status, reason="", added=0, updated=0, skipped=0):
+        run_log.write_export_run(cfg, account, catch_up, status, reason, added, updated, skipped, _start)
     if dry_run:
         for name in bots:
             files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp)
             missing_note = " missing=1" if missing else ""
             sys.stdout.write("dry-run bot %s files=%s secrets_skipped=%s lines_dropped=%s%s\n" % (name, len(files) - 1 if files is not None and "manifest.json" in files else 0, secrets, dropped, missing_note))
+        _rl("ok")
         return 0
     now = datetime.now(timezone.utc)
     lock_path = os.path.join(cfg["export_home"], "locks", account + ".lock")
@@ -385,12 +390,14 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
         refusal = run_lock.catchup_refusal(now, stop)
         if refusal:
             sys.stderr.write("catch-up refused: %s\n" % refusal)
+            _rl("refused", "catchup_window")
             return 4
     else:
         stop = now + timedelta(seconds=chat_digest.SUMMARY_BUDGET_S + 900)
     lock = run_lock.acquire(lock_path, "catch-up" if catch_up else "snapshot", stop)
     if lock is None:
         sys.stderr.write("skipped: account lock held\n")
+        _rl("skipped", "lock_held")
         return 5
     try:
         try:
@@ -398,6 +405,7 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             v2 = export_v2.build_v2(bots, cfg, out_dir, account, catch_up=catch_up, stop_check=stop_check)
         except export_v2.StopReached:
             sys.stderr.write("stopped: hard stop reached; previous tree kept; publish skipped\n")
+            _rl("stopped", "stop_reached")
             return 6
         built = []
         for name in bots:
@@ -464,6 +472,7 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             hits = scan_tree(staging, allow_content_paths=frozenset({VIP_EXPORT_PATH}))
             if hits:
                 sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
+                _rl("failed", "secret_guard")
                 return 7
             # swap
             backup = out_dir + ".bak"
@@ -487,6 +496,11 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             carried_note = " carried=1" if _files is not None and "manifest.json" in _files and json.loads(_files["manifest.json"].decode("utf-8")).get("carried_forward") else ""
             sys.stdout.write("bot %s files=%s secrets_skipped=%s lines_dropped=%s%s%s\n" % (name, copied, secrets, dropped, missing_note, carried_note))
         sys.stdout.write("account files=%d calls=%d stale=%d\n" % (len(account_files), v2.calls, len(v2.stale)))
+        carried = sum(1 for _n, _f, *_rest in built if _f is not None and "manifest.json" in _f and json.loads(_f["manifest.json"].decode()).get("carried_forward"))
+        secrets = sum(s for _n, _f, _c, s, *r in built)
+        missing = sum(1 for _n, _f, _c, _s, _d, m in built if m)
+        added = len(account_files) + sum((len(_f) if _f else 0) for _n, _f, *_r in built)
+        _rl("ok", added=added, updated=carried, skipped=secrets + missing + len(v2.stale))
         return 0
     finally:
         run_lock.release(lock)
