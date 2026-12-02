@@ -3,7 +3,7 @@ import tempfile
 import os
 import json
 import datetime
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from email_collect import (
     normalize_address,
@@ -199,7 +199,7 @@ class TestEmailCollect(unittest.TestCase):
                 
             # Test query command
             argv = ['query', '--senders', senders_path, '--inbox', inbox_dir]
-            with patch('sys.stdout') as mock_stdout:
+            with patch('sys.stdout'):
                 result = main(argv)
                 self.assertEqual(result, 0)
                 
@@ -209,7 +209,7 @@ class TestEmailCollect(unittest.TestCase):
                 f.write('{"gmail_id": "18c0000000000001", "thread_id": "thread123", "internal_date_ms": 1234567890, "from": "Ann <ann@example.org>", "labels": []}\n')
                 
             argv = ['collect', '--senders', senders_path, '--inbox', inbox_dir, '--lock', lock_path, '--mode', 'incremental', '--input', input_file]
-            with patch('sys.stdout') as mock_stdout:
+            with patch('sys.stdout'):
                 result = main(argv)
                 self.assertEqual(result, 0)
 

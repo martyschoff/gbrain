@@ -1,5 +1,5 @@
 import unittest
-from model_usage import *
+from model_usage import chat_rows, extract_tags, image_rows, ran_where_from, summary_row, validate_model_tag, write_csvs
 
 class TestModelUsage(unittest.TestCase):
     def test_validate_model_tag(self):

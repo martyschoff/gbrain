@@ -4,9 +4,8 @@ import tempfile
 import shutil
 import sqlite3
 import unittest
-from unittest.mock import Mock, patch
 
-from export_v2 import load_v2_config, build_v2, resolve_search_index, V2Result, StopReached
+from export_v2 import load_v2_config, build_v2, resolve_search_index, StopReached
 
 class FakeClient:
     def __init__(self, hosts):
@@ -167,7 +166,6 @@ class TestExportV2(unittest.TestCase):
         self.assertIn("zen-goldie", beta_digest)
         
         # Check project files from result.account_files (not disk)
-        projects_dir = os.path.join(self.tmp, "output", "projects")
         gbrain_md = result.account_files["projects/gbrain.md"]
         triplog_rv_md = result.account_files["projects/triplog-rv.md"]
         unassigned_md = result.account_files["projects/unassigned.md"]
@@ -233,7 +231,7 @@ class TestExportV2(unittest.TestCase):
         client0 = FakeClient(cfg["summary_hosts"])
         
         # First run with no stop - get full call count
-        result0 = build_v2(bots, cfg, os.path.join(self.tmp, "output"), "personalgrok", 
+        build_v2(bots, cfg, os.path.join(self.tmp, "output"), "personalgrok", 
                           catch_up=True, client=client0)
         total_calls = client0.calls
         
@@ -252,7 +250,7 @@ class TestExportV2(unittest.TestCase):
             
         # Second run without stop_check should have no calls
         client2 = FakeClient(cfg["summary_hosts"])
-        result2 = build_v2(bots, cfg_fresh, os.path.join(fresh_export_home, "output"), "personalgrok", 
+        build_v2(bots, cfg_fresh, os.path.join(fresh_export_home, "output"), "personalgrok", 
                          catch_up=True, client=client2)
         
         self.assertEqual(client1.calls, 1)

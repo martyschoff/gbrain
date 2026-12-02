@@ -4,7 +4,7 @@ import os
 import json
 import shutil
 from datetime import datetime, timezone
-from unittest.mock import patch, MagicMock, call
+from unittest.mock import patch, MagicMock
 import importlib.util
 import io
 from contextlib import redirect_stdout, redirect_stderr
@@ -53,8 +53,6 @@ class TestBoxExport(unittest.TestCase):
             f.write('{"id":"testbot","name":"Test Bot","contact":"' + "a@" + "example.org" + '"}\n')
         
         # Do NOT mock has_content_hit
-        secrets = [0]
-        dropped = [0]
         result = box_export.build_bot("testbot", root, "personalgrok", "2026-12-02T03:00:00-05:00")
         files = result[0]
         self.assertIn(b'"name":"testbot"', files["profile.json"])

@@ -1,6 +1,4 @@
 import unittest
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 from project_summary import (
     ny_stamp_ms,

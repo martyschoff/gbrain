@@ -25,8 +25,8 @@ import tempfile
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from export_deny import denied_content, denied_name, _mail_drop_lines
-from secret_rules import secret_content, secret_name, secret_name_rule
+from export_deny import denied_content, denied_name
+from secret_rules import secret_content, secret_name
 from line_drop import apply_line_drop, has_content_hit, scan_tree
 import run_lock
 import export_v2

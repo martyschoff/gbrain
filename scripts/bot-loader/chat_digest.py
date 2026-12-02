@@ -6,8 +6,7 @@ import sqlite3
 import time
 import urllib.parse
 import tempfile
-from typing import Any, Optional, Tuple, List, Dict, Set, Union
-from line_drop import apply_line_drop, has_content_hit
+from line_drop import has_content_hit
 
 PROMPT_VERSION = 1
 MAP_TOKENS = 24000
@@ -425,20 +424,16 @@ def run_reduce(client, cache, kind, project, facts, bodies) -> tuple[dict, dict 
         # Group facts greedily so each group's reduce_prompt fits MAP_TOKENS
         chunks = []
         current_chunk = []
-        current_estimate = 0
         
         for fact in facts:
-            fact_text = fact[1]
             prompt = reduce_prompt(project, current_chunk + [fact])
             estimate = est_tokens(len(prompt))
             if estimate > MAP_TOKENS and current_chunk:
                 # Start new chunk
                 chunks.append(current_chunk)
                 current_chunk = [fact]
-                current_estimate = 0
             else:
                 current_chunk.append(fact)
-                current_estimate = estimate
 
         if current_chunk:
             chunks.append(current_chunk)

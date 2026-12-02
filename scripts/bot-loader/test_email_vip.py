@@ -1,5 +1,5 @@
 import unittest
-from email_collect import normalize_address, build_matcher, classify_message
+from email_collect import build_matcher, classify_message
 
 class TestEmailVIP(unittest.TestCase):
     def setUp(self):

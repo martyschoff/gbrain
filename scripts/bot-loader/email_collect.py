@@ -6,7 +6,6 @@ import sys
 import datetime
 from email.utils import parseaddr
 from collections import defaultdict
-from pathlib import Path
 
 from line_drop import apply_line_drop
 from run_lock import ZONE, stop_instant, catchup_refusal, acquire, release

@@ -5,7 +5,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
-import bisect
 import io
 
 COLUMNS = ["date","project","piece","model","ran_where","host_or_provider","source","evidence"]

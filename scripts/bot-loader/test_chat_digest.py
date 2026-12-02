@@ -4,6 +4,7 @@ import unittest
 import sqlite3
 from unittest.mock import patch, MagicMock
 import chat_digest
+from line_drop import apply_line_drop
 
 class TestChatDigest(unittest.TestCase):
     def setUp(self):
@@ -187,7 +188,7 @@ id=2 fact=Another test"""
     def test_secret_filtering(self):
         # Create a body with a secret line
         body = "pass" + "word: " + "zz-secret-99\nother lines"
-        dropped_body, _ = chat_digest.apply_line_drop(body)
+        dropped_body, _ = apply_line_drop(body)
         items = [
             {"id": 1, "text": dropped_body, "body_hash": "hash1", "timestamp_ms": 1234567890, "role": "user", "date": "2023-01-01"}
         ]
