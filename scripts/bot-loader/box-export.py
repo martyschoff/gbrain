@@ -475,6 +475,8 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                     os.makedirs(os.path.dirname(dest), exist_ok=True)
                     with open(dest, "wb") as handle:
                         handle.write(payload)
+                with open(os.path.join(staging, "EXPORTED_AT"), "w", encoding="utf-8") as handle:
+                    handle.write(stamp + "\n")
                 # check for secret hits
                 # the one approved exception: addresses may appear only in email/vip-senders.json
                 hits = scan_tree(staging, allow_content_paths=frozenset({VIP_EXPORT_PATH}))

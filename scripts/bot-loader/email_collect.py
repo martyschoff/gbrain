@@ -8,7 +8,7 @@ from email.utils import parseaddr
 from collections import defaultdict
 
 from line_drop import apply_line_drop
-from run_lock import ZONE, stop_instant, catchup_refusal, acquire, release
+from run_lock import ZONE, stop_instant, catchup_refusal, acquire, release, fail_reason
 import run_log
 
 EMAIL_BATCH = 100
@@ -198,7 +198,10 @@ def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock
         if "refused" in report:
             status, reason, added, skipped = "refused", "catchup_window", 0, 0
         elif report.get("skipped"):
-            status, reason, added, skipped = "skipped", "lock_held", 0, 0
+            reason = fail_reason() or "lock_held"
+            if not isinstance(reason, str) or not re.match(r"^[a-z0-9_]{1,40}$", reason):
+                reason = "lock_held"
+            status, added, skipped = "skipped", 0, 0
         elif report.get("stopped"):
             status, reason = "stopped", "stop_reached"
             added = int(report.get("written") or 0)
@@ -392,7 +395,13 @@ def main(argv: list[str]) -> int:
             run_log_path = os.environ["GBRAIN_BOX_EXPORT_RUNLOG"]
         else:
             inbox_dir = os.path.abspath(args.inbox)
-            export_home = os.path.dirname(inbox_dir)
+            parent = os.path.dirname(inbox_dir)
+            if os.path.basename(inbox_dir) == "email-inbox":
+                export_home = parent
+            elif os.path.basename(parent) == "email-inbox":
+                export_home = os.path.dirname(parent)
+            else:
+                export_home = parent
             run_log_path = run_log.default_path(export_home)
 
         report = collect(
