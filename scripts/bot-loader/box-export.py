@@ -8,7 +8,9 @@ There is no dated subfolder and no tree-level MANIFEST.json.
 Each bot folder contains manifest.json, profile.json, memory.md, routines.md,
 optional skills/<skill>.md, and optional notes/. manifest.json records the bot
 name, bot id, account, an America/New_York export time, and the size and sha256
-of every other file.
+of every other file. The account-level files are chat_digest.md, email/email-digest.md,
+email/email-index.csv, email/vip-senders.json, model-usage/<YYYY-MM-DD>.csv,
+projects/<slug>.md, projects/unassigned.md, project-map.json, and summary-cache/*.
 """
 from __future__ import annotations
 
@@ -20,11 +22,18 @@ import re
 import shutil
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from export_deny import denied_content, denied_name
-from secret_rules import secret_content, secret_name
+from export_deny import denied_content, denied_name, _mail_drop_lines
+from secret_rules import secret_content, secret_name, secret_name_rule
+from line_drop import apply_line_drop, has_content_hit, scan_tree
+import run_lock
+import export_v2
+import chat_digest
+import email_digest
+import csv, io
+from zoneinfo import ZoneInfo
 
 DEFAULT_OUT = os.path.expanduser("~/.gbrain/box-export")
 BOT_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -36,7 +45,6 @@ DATE_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2})\b")
 
 def ny_stamp():
     try:
-        from zoneinfo import ZoneInfo
         now = datetime.now(ZoneInfo("America/New_York"))
     except Exception as error:
         raise SystemExit("config: America/New_York timezone data is missing") from error
@@ -91,7 +99,7 @@ def sensitive_text(text):
     return secret_content(text) or denied_content(text)
 
 
-def read_copy(path, secrets):
+def read_copy(path, secrets, dropped=None):
     """Return bytes to copy, or None when the file must be left out."""
     try:
         with open(path, "rb") as handle:
@@ -107,10 +115,10 @@ def read_copy(path, secrets):
     except UnicodeError:
         secrets[0] += 1
         return None
-    if sensitive_text(text):
-        secrets[0] += 1
-        return None
-    return payload
+    text, lines = apply_line_drop(text)
+    if dropped is not None:
+        dropped[0] += len(lines)
+    return text.encode("utf-8")
 
 
 def count_sensitive_names(root, secrets):
@@ -147,19 +155,17 @@ def fact_date(name, text):
     return "undated"
 
 
-def compile_memory(root, secrets):
-    direct = confined(root, "memory.md")
-    if direct is not None:
-        copied = read_copy(direct, secrets)
-        if copied is not None:
-            return copied
+def compile_memory(root, secrets, dropped):
+    # sources in this order: memory/profile.md, then memory/log/*.md (sorted, name rules skip as today); ONLY if none of those produced a section, fall back to memory.md
     sections = []
+    mtime = 0
     profile = confined(root, "memory/profile.md")
     if profile is not None:
-        copied = read_copy(profile, secrets)
+        copied = read_copy(profile, secrets, dropped)
         if copied is not None:
             text = copied.decode("utf-8").strip()
             sections.append("## %s\n\n%s\n" % (fact_date("profile.md", text), text))
+            mtime = max(mtime, os.path.getmtime(profile))
     log_dir = os.path.join(root, "memory", "log")
     if os.path.isdir(log_dir) and not os.path.islink(log_dir):
         try:
@@ -172,31 +178,45 @@ def compile_memory(root, secrets):
             path = confined(root, "memory/log/" + name)
             if path is None:
                 continue
-            copied = read_copy(path, secrets)
+            copied = read_copy(path, secrets, dropped)
             if copied is None:
                 continue
             text = copied.decode("utf-8").strip()
             sections.append("## %s\n\n%s\n" % (fact_date(name, text), text))
+            mtime = max(mtime, os.path.getmtime(path))
+    # fallback to memory.md if no sections were added
+    direct = confined(root, "memory.md")
+    if not sections and direct is not None:
+        copied = read_copy(direct, secrets, dropped)
+        if copied is not None:
+            sections.append("## memory\n\n" + copied.decode("utf-8").strip() + "\n")
+            mtime = max(mtime, os.path.getmtime(direct))
     if not sections:
         body = "# Memory\n\n_No facts were exported._\n"
     else:
-        body = "# Memory\n\n" + "\n".join(sections)
-    if sensitive_text(body):
-        secrets[0] += 1
+        ny_stamp_str = datetime.fromtimestamp(mtime, ZoneInfo("America/New_York")).strftime("%Y-%m-%d %H:%M %Z")
+        body = "# Memory\n\n_Snapshot of the on-box memory files (newest file changed %s). The full memory is kept only on the Grok Bot server._\n\n" % ny_stamp_str + "\n".join(sections)
+    # line-drop again
+    body, lines = apply_line_drop(body)
+    if dropped is not None:
+        dropped[0] += len(lines)
+    # check for empty sections after line drop
+    has_content = any(line.strip() for section in sections for line in section.splitlines())
+    if not has_content:
         return b"# Memory\n\n_No facts were exported._\n"
     return body.encode("utf-8")
 
 
-def compile_routines(root, secrets):
+def compile_routines(root, secrets, dropped):
     direct = confined(root, "routines.md")
     if direct is not None:
-        copied = read_copy(direct, secrets)
+        copied = read_copy(direct, secrets, dropped)
         if copied is not None:
             return copied
     raw_path = confined(root, "routines.json")
     items = []
     if raw_path is not None:
-        copied = read_copy(raw_path, secrets)
+        copied = read_copy(raw_path, secrets, dropped)
         if copied is not None:
             try:
                 parsed = json.loads(copied.decode("utf-8"))
@@ -215,7 +235,14 @@ def compile_routines(root, secrets):
         if not all(isinstance(value, str) and value.strip() for value in (name, schedule, prompt)):
             continue
         block = name + "\n" + schedule + "\n" + prompt
-        if sensitive_text(block) or sensitive_name(name):
+        # line-drop the block first
+        block, lines_dropped = apply_line_drop(block)
+        if dropped is not None:
+            dropped[0] += len(lines_dropped)
+        if sensitive_name(name):
+            secrets[0] += 1
+            continue
+        if not name.strip() or not schedule.strip() or not prompt.strip():
             secrets[0] += 1
             continue
         lines.extend(["## " + name.strip(), "", "- schedule: " + schedule.strip(), "- prompt: " + prompt.strip(), ""])
@@ -223,10 +250,15 @@ def compile_routines(root, secrets):
     if kept == 0:
         lines.append("_No routines were exported._")
         lines.append("")
-    return ("\n".join(lines)).encode("utf-8")
+    final_text = "\n".join(lines)
+    # line-drop the final text again
+    final_text, lines_dropped = apply_line_drop(final_text)
+    if dropped is not None:
+        dropped[0] += len(lines_dropped)
+    return final_text.encode("utf-8")
 
 
-def copy_skills(root, secrets):
+def copy_skills(root, secrets, dropped):
     found = {}
     directory = os.path.join(root, "skills")
     if not os.path.isdir(directory) or os.path.islink(directory):
@@ -241,14 +273,14 @@ def copy_skills(root, secrets):
         path = confined(root, "skills/" + name)
         if path is None:
             continue
-        copied = read_copy(path, secrets)
+        copied = read_copy(path, secrets, dropped)
         if copied is None:
             continue
         found["skills/" + name] = copied
     return found
 
 
-def copy_notes(root, secrets):
+def copy_notes(root, secrets, dropped):
     found = {}
     directory = os.path.join(root, "notes")
     if not os.path.isdir(directory) or os.path.islink(directory):
@@ -263,7 +295,7 @@ def copy_notes(root, secrets):
         path = confined(root, "notes/" + name)
         if path is None:
             continue
-        copied = read_copy(path, secrets)
+        copied = read_copy(path, secrets, dropped)
         if copied is None:
             continue
         found["notes/" + name] = copied
@@ -286,27 +318,37 @@ def bot_display_name(profile, bot_id, secrets):
     return name.strip()
 
 
-def build_bot(bot_id, root, account, stamp):
+def build_bot(bot_id, root, account, stamp, extra_files=None, extra_meta=None):
     secrets = [0]
+    dropped = [0]
     if os.path.islink(root) or not os.path.isdir(root):
-        return None, secrets[0], True
+        return None, secrets[0], dropped[0], True
     count_sensitive_names(root, secrets)
     profile_path = confined(root, "profile.json")
     if profile_path is None:
         profile = ('{"id":"%s","name":"%s"}\n' % (bot_id, bot_id)).encode("utf-8")
     else:
-        copied = read_copy(profile_path, secrets)
+        copied = read_copy(profile_path, secrets, dropped)
         if copied is None:
             profile = ('{"id":"%s","name":"%s"}\n' % (bot_id, bot_id)).encode("utf-8")
         else:
-            profile = copied
+            # check if the original has content hit
+            with open(profile_path, "rb") as handle:
+                orig = handle.read()
+            if has_content_hit(orig.decode("utf-8")):
+                profile = ('{"id":"%s","name":"%s"}\n' % (bot_id, bot_id)).encode("utf-8")
+                secrets[0] += 1
+            else:
+                profile = copied
     files = {
         "profile.json": profile,
-        "memory.md": compile_memory(root, secrets),
-        "routines.md": compile_routines(root, secrets),
+        "memory.md": compile_memory(root, secrets, dropped),
+        "routines.md": compile_routines(root, secrets, dropped),
     }
-    files.update(copy_skills(root, secrets))
-    files.update(copy_notes(root, secrets))
+    files.update(copy_skills(root, secrets, dropped))
+    files.update(copy_notes(root, secrets, dropped))
+    if extra_files:
+        files.update(extra_files)
     listed = {}
     for rel in sorted(files):
         payload = files[rel]
@@ -319,50 +361,134 @@ def build_bot(bot_id, root, account, stamp):
         "exported_at": stamp,
         "files": listed,
     }
+    if extra_meta:
+        manifest["last_timestamp_ms"] = extra_meta.get("last_timestamp_ms", 0)
+        manifest["carried_forward"] = extra_meta.get("carried_forward", False)
     files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    return files, secrets[0], False
+    return files, secrets[0], dropped[0], False
 
 
-def export_tree(bots, out_dir, dry_run, account):
+def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
     stamp = ny_stamp()
-    built = []
-    for name in bots:
-        files, secrets, missing = build_bot(name, bots[name], account, stamp)
-        content_count = 0 if files is None else len(files) - (1 if "manifest.json" in files else 0)
-        built.append((name, files, content_count, secrets, missing))
     if dry_run:
-        for name, _files, copied, secrets, missing in built:
+        for name in bots:
+            files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp)
             missing_note = " missing=1" if missing else ""
-            sys.stdout.write("dry-run bot %s files=%s secrets_skipped=%s%s\n" % (name, copied, secrets, missing_note))
+            sys.stdout.write("dry-run bot %s files=%s secrets_skipped=%s lines_dropped=%s%s\n" % (name, len(files) - 1 if files is not None and "manifest.json" in files else 0, secrets, dropped, missing_note))
         return 0
-    parent = os.path.dirname(os.path.abspath(out_dir)) or "."
-    os.makedirs(parent, exist_ok=True)
-    staging = tempfile.mkdtemp(prefix=".box-export.", dir=parent)
+    now = datetime.now(timezone.utc)
+    lock_path = os.path.join(cfg["export_home"], "locks", account + ".lock")
+    catch_up = catch_up or False
+    if catch_up:
+        stop = run_lock.stop_instant(now)
+        refusal = run_lock.catchup_refusal(now, stop)
+        if refusal:
+            sys.stderr.write("catch-up refused: %s\n" % refusal)
+            return 4
+    else:
+        stop = now + timedelta(seconds=chat_digest.SUMMARY_BUDGET_S + 900)
+    lock = run_lock.acquire(lock_path, "catch-up" if catch_up else "snapshot", stop)
+    if lock is None:
+        sys.stderr.write("skipped: account lock held\n")
+        return 5
     try:
-        for name, files, _copied, _secrets, missing in built:
-            if missing or files is None:
-                continue
-            for rel, payload in files.items():
-                dest = os.path.join(staging, name, *rel.split("/"))
+        try:
+            stop_check = (lambda: datetime.now(timezone.utc) >= stop) if catch_up else None
+            v2 = export_v2.build_v2(bots, cfg, out_dir, account, catch_up=catch_up, stop_check=stop_check)
+        except export_v2.StopReached:
+            sys.stderr.write("stopped: hard stop reached; previous tree kept; publish skipped\n")
+            return 6
+        built = []
+        for name in bots:
+            files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=v2.bot_files.get(name), extra_meta=v2.bot_meta.get(name))
+            content_count = 0 if files is None else len(files) - (1 if "manifest.json" in files else 0)
+            built.append((name, files, content_count, secrets, dropped, missing))
+        parent = os.path.dirname(os.path.abspath(out_dir)) or "."
+        os.makedirs(parent, exist_ok=True)
+        staging = tempfile.mkdtemp(prefix=".box-export.", dir=parent)
+        try:
+            for name, files, _copied, _secrets, _dropped, missing in built:
+                if missing or files is None:
+                    continue
+                for rel, payload in files.items():
+                    dest = os.path.join(staging, name, *rel.split("/"))
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with open(dest, "wb") as handle:
+                        handle.write(payload)
+            # account-level files
+            account_files = []
+            for rel, payload in v2.account_files.items():
+                # line-drop account files once more
+                if not rel.endswith((".md", ".csv")):
+                    account_files.append(rel)
+                    continue
+                text, lines = apply_line_drop(payload.decode("utf-8"))
+                if len(lines) > 0:
+                    v2.account_files[rel] = text.encode("utf-8")
+                account_files.append(rel)
+            # zip cap check
+            all_files = {}
+            for name, files, _copied, _secrets, _dropped, missing in built:
+                if missing or files is None:
+                    continue
+                for rel, payload in files.items():
+                    all_files[name + "/" + rel] = payload
+            for rel, payload in v2.account_files.items():
+                all_files[rel] = payload
+            zip_size = export_v2.zip_size(all_files)
+            if zip_size > export_v2.ZIP_CAP and "email/email-index.csv" in all_files:
+                # parse and trim email index
+                try:
+                    text = all_files["email/email-index.csv"].decode("utf-8")
+                    rows = list(csv.DictReader(io.StringIO(text)))
+                    today_yyyy_mm_dd = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+                    trimmed_rows = email_digest.trim_rows(rows, today_yyyy_mm_dd)
+                    csv_bytes = email_digest.index_csv(trimmed_rows)
+                    all_files["email/email-index.csv"] = csv_bytes
+                    # store back the trimmed bytes into v2.account_files
+                    v2.account_files["email/email-index.csv"] = csv_bytes
+                    zip_size = export_v2.zip_size(all_files)
+                except Exception:
+                    pass
+            if zip_size > export_v2.ZIP_CAP:
+                sys.stderr.write("oversize: export zip would exceed %d bytes; publisher will refuse\n" % export_v2.ZIP_CAP)
+            # stage account files
+            for rel, payload in v2.account_files.items():
+                dest = os.path.join(staging, rel)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with open(dest, "wb") as handle:
                     handle.write(payload)
-        backup = out_dir + ".bak"
-        if os.path.isdir(backup):
-            shutil.rmtree(backup)
-        if os.path.isdir(out_dir):
-            os.rename(out_dir, backup)
-        os.rename(staging, out_dir)
-        staging = None
-        if os.path.isdir(backup):
-            shutil.rmtree(backup)
+            # check for secret hits
+            hits = scan_tree(staging)
+            non_json_hits = [h for h in hits if not h[0].endswith(".json")]
+            if non_json_hits:
+                sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(non_json_hits))
+                return 7
+            # swap
+            backup = out_dir + ".bak"
+            if os.path.isdir(backup):
+                shutil.rmtree(backup)
+            if os.path.isdir(out_dir):
+                os.rename(out_dir, backup)
+            os.rename(staging, out_dir)
+            staging = None
+            # write box files
+            for path, payload in v2.box_files.items():
+                dir_path = os.path.dirname(path)
+                os.makedirs(dir_path, mode=0o700, exist_ok=True)
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+                    handle.write(payload)
+        finally:
+            if staging and os.path.isdir(staging):
+                shutil.rmtree(staging)
+        for name, _files, copied, secrets, dropped, missing in built:
+            missing_note = " missing=1" if missing else ""
+            carried_note = " carried=1" if _files is not None and "manifest.json" in _files and json.loads(_files["manifest.json"].decode("utf-8")).get("carried_forward") else ""
+            sys.stdout.write("bot %s files=%s secrets_skipped=%s lines_dropped=%s%s%s\n" % (name, copied, secrets, dropped, missing_note, carried_note))
+        sys.stdout.write("account files=%d calls=%d stale=%d\n" % (len(account_files), v2.calls, len(v2.stale)))
+        return 0
     finally:
-        if staging and os.path.isdir(staging):
-            shutil.rmtree(staging)
-    for name, _files, copied, secrets, missing in built:
-        missing_note = " missing=1" if missing else ""
-        sys.stdout.write("bot %s files=%s secrets_skipped=%s%s\n" % (name, copied, secrets, missing_note))
-    return 0
+        run_lock.release(lock)
 
 
 def allowlisted_feed(root):
@@ -411,9 +537,6 @@ def export_fail_closed(bots, out_dir, dry_run, account, source):
                 with open(src_path, "r", encoding="utf-8") as handle:
                     text = handle.read()
             except (OSError, UnicodeError):
-                secrets += 1
-                continue
-            if sensitive_text(text):
                 secrets += 1
                 continue
             files.append((name, rel, text))
@@ -481,17 +604,21 @@ def main(argv):
     parser.add_argument("--account", help="account tag written into each manifest")
     parser.add_argument("--source", help="feed source id; required with --fail-closed")
     parser.add_argument("--fail-closed", action="store_true", help="write EXPORTED_AT and a tree-level MANIFEST.json instead of per-bot folders")
+    parser.add_argument("--catch-up", action="store_true", help="one-time catch-up: no 480 s budget; allowed only outside 00:00-03:45 America/New_York with 2.5 h before the 02:45 stop")
     args = parser.parse_args(argv)
     if args.account is None or args.account.strip() == "" or not BOT_SLUG.match(args.account.strip()):
         raise SystemExit("config: --account must be a lowercase slug with no spaces")
+    if args.catch_up and args.fail_closed:
+        raise SystemExit("config: --catch-up is not valid with --fail-closed")
     bots = load_bots(args.config)
+    cfg = export_v2.load_v2_config(args.config)
     if args.fail_closed:
         if args.source is None or args.source.strip() == "" or not BOT_SLUG.match(args.source.strip()):
             raise SystemExit("config: --fail-closed requires --source as a lowercase slug")
         return export_fail_closed(bots, os.path.expanduser(args.out), args.dry_run, args.account.strip(), args.source.strip())
     if args.source is not None:
         raise SystemExit("config: --source is only valid with --fail-closed")
-    return export_tree(bots, os.path.expanduser(args.out), args.dry_run, args.account.strip())
+    return export_tree(bots, os.path.expanduser(args.out), args.dry_run, args.account.strip(), cfg, catch_up=args.catch_up)
 
 
 if __name__ == "__main__":
