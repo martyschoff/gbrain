@@ -4,7 +4,8 @@ import os
 import json
 
 from chat_digest import SummaryCache
-from email_digest import load_inbox, assign_projects, digest_email, index_rows, trim_rows, render_email_digest, vip_senders_json
+from email_digest import load_inbox, assign_projects, digest_email, index_rows, trim_rows, render_email_digest
+from vip_export import vip_senders_json
 
 class FakeClient:
     def __init__(self):
@@ -198,8 +199,8 @@ class TestEmailDigest(unittest.TestCase):
         result = vip_senders_json(senders)
         self.assertIn(b"alpha", result)
         self.assertIn(b"Alpha", result)
-        self.assertNotIn(b"@", result)
-        self.assertEqual(result.count(b"alpha"), 1)
+        self.assertIn(b"a@example.org", result)  # addresses are exported for VIP senders (approved exception)
+        self.assertNotIn(b"b@example.org", result)  # never for non-VIP senders
         self.assertEqual(result.count(b"address_count"), 1)
         
     def test_render_email_digest(self):

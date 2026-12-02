@@ -48,10 +48,11 @@ from email_digest import (
     index_rows,
     index_csv,
     render_email_digest,
-    vip_senders_json,
 )
+from vip_export import vip_senders_json
 from email_collect import load_senders
 from line_drop import apply_line_drop
+from summary_config import map_tokens, summary_timeout
 
 
 class StopReached(Exception):
@@ -90,6 +91,7 @@ def load_v2_config(config_path: str) -> dict:
         cfg["export_home"], "email-inbox", "email-senders.json"
     )
     cfg["media_window_ms"] = cfg.get("media_window_ms", MEDIA_WINDOW_MS)
+    summary_timeout(True, cfg), summary_timeout(False, cfg), map_tokens(cfg)  # fail fast on bad values
 
     return cfg
 
@@ -210,6 +212,7 @@ def _map_reduce(
     cache: SummaryCache,
     agent_to_bot: Dict[str, str],
     stop_check: Callable[[], bool] | None,
+    limit: int | None = None,
 ) -> Tuple[
     Dict[str, List[Tuple[Any, Any]]],   # project_facts
     Dict[str, List[Tuple[str, Any, Any]]],  # bot_facts keyed by bot name
@@ -249,7 +252,7 @@ def _map_reduce(
                 for m in group
             ]
             overhead = len(map_prompt(slug, []))
-            chunks = pack_chunks(items, overhead)
+            chunks = pack_chunks(items, overhead, limit)
 
             for chunk in chunks:
                 if stop_check and stop_check():
@@ -292,7 +295,7 @@ def _map_reduce(
         }
         if stop_check and stop_check():
             raise StopReached
-        res = run_reduce(client, cache, "chat", slug, project_facts[slug], bodies)
+        res = run_reduce(client, cache, "chat", slug, project_facts[slug], bodies, limit)
         if res is None:
             stale.append(slug)
             slug_summaries[slug] = None
@@ -331,6 +334,7 @@ def _email(
     projects: List[dict],
     gh_owner: str | None,
     stop_check: Callable[[], bool] | None = None,
+    map_limit: int | None = None,
 ) -> Tuple[
     List[Any],                     # email usage rows
     dict,                          # result dict from digest_email
@@ -350,7 +354,7 @@ def _email(
 
     if records:
         try:  # the catch-up's hard stop (§11) also bounds the email model calls
-            result = digest_email(records, projects, gh_owner, client, cache, stop_check=stop_check)
+            result = digest_email(records, projects, gh_owner, client, cache, stop_check=stop_check, map_tokens=map_limit)
         except EmailStopReached:
             raise StopReached
     else:
@@ -555,8 +559,10 @@ def build_v2(
     gh_owner = cfg["gh_owner"]
 
     # Initialise client & cache
+    map_limit = map_tokens(cfg)
     client = client or SummaryClient(
         cfg["summary_hosts"],
+        timeout=summary_timeout(catch_up, cfg),
         deadline=None if catch_up else time.monotonic() + SUMMARY_BUDGET_S,
     )
     cache = SummaryCache(os.path.join(cfg["export_home"], "summary-cache"))
@@ -605,13 +611,14 @@ def build_v2(
         cache,
         agent_to_bot,
         stop_check,
+        map_limit,
     )
 
     # ------------------------------------------------------------------- #
     # Email processing (must happen before usage CSVs)
     # ------------------------------------------------------------------- #
     email_usage, email_result, email_index_bytes, vip_bytes, email_box_entry, email_digest_bytes = _email(
-        cfg, account, client, cache, projects, gh_owner, stop_check
+        cfg, account, client, cache, projects, gh_owner, stop_check, map_limit
     )
 
     # ------------------------------------------------------------------- #

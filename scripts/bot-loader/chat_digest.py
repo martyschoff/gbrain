@@ -9,7 +9,7 @@ import tempfile
 from line_drop import has_content_hit
 
 PROMPT_VERSION = 1
-MAP_TOKENS = 24000
+MAP_TOKENS = 6000  # map chunk size in est. tokens (chars/4); config key map_chunk_tokens overrides, see summary_config.py
 SUMMARY_TIMEOUT_S = 60
 SUMMARY_MAX_OUTPUT_TOKENS = 1024  # caps runaway fact lists; observed uncapped calls ran to the context limit
 SUMMARY_BUDGET_S = 480
@@ -153,7 +153,8 @@ def explicit_links(body: str, projects: list[dict], gh_owner: str | None) -> dic
 def est_tokens(chars: int) -> int:
     return (chars + 3) // 4
 
-def pack_chunks(items: list[dict], overhead_chars: int, limit: int = MAP_TOKENS) -> list[list[dict]]:
+def pack_chunks(items: list[dict], overhead_chars: int, limit: int | None = None) -> list[list[dict]]:
+    limit = MAP_TOKENS if limit is None else limit
     chunks = []
     current_chunk = []
     current_estimate = 0
@@ -403,7 +404,8 @@ def run_map(client, cache, kind, project, chunk_items) -> tuple[list, dict | Non
     text, host_info = res
     return (parse_facts(text, set(ids), bodies), host_info)
 
-def run_reduce(client, cache, kind, project, facts, bodies) -> tuple[dict, dict | None] | None:
+def run_reduce(client, cache, kind, project, facts, bodies, limit=None) -> tuple[dict, dict | None] | None:
+    limit = MAP_TOKENS if limit is None else limit
     if not facts:
         return ({"goal": None, "decisions": [], "state": None}, None)
 
@@ -411,7 +413,7 @@ def run_reduce(client, cache, kind, project, facts, bodies) -> tuple[dict, dict 
     fact_texts = [f for _, f in facts]
 
     estimate = est_tokens(len(reduce_prompt(project, facts)))
-    if estimate <= MAP_TOKENS:
+    if estimate <= limit:
         # Single call path
         prompt = reduce_prompt(project, facts)
         res = cached_call(client, cache, kind + ":reduce:" + project, flat_ids, [hashlib.sha256(f.encode()).hexdigest() for f in fact_texts], prompt)
@@ -421,14 +423,14 @@ def run_reduce(client, cache, kind, project, facts, bodies) -> tuple[dict, dict 
         return (parse_reduce(text, set(flat_ids), bodies), host_info)
     else:
         # Split into groups and reduce each group
-        # Group facts greedily so each group's reduce_prompt fits MAP_TOKENS
+        # Group facts greedily so each group's reduce_prompt fits the limit
         chunks = []
         current_chunk = []
         
         for fact in facts:
             prompt = reduce_prompt(project, current_chunk + [fact])
             estimate = est_tokens(len(prompt))
-            if estimate > MAP_TOKENS and current_chunk:
+            if estimate > limit and current_chunk:
                 # Start new chunk
                 chunks.append(current_chunk)
                 current_chunk = [fact]

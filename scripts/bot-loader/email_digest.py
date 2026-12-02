@@ -5,7 +5,7 @@ import hashlib
 from datetime import datetime, timedelta
 
 from line_drop import apply_line_drop
-from chat_digest import classify, pack_chunks, run_map, run_reduce, map_prompt
+from chat_digest import MAP_TOKENS, classify, pack_chunks, run_map, run_reduce, map_prompt
 from model_usage import summary_row, ny_date
 
 EMAIL_INDEX_ZIP_DAYS = 90
@@ -82,7 +82,7 @@ def assign_projects(records, projects, gh_owner) -> dict[str, list[str]]:
         result[gid] = slugs
     return result
 
-def digest_email(records, projects, gh_owner, client, cache, stop_check=None) -> dict:
+def digest_email(records, projects, gh_owner, client, cache, stop_check=None, map_tokens=None) -> dict:
     assignment = assign_projects(records, projects, gh_owner)
     
     # group records by project
@@ -139,7 +139,7 @@ def digest_email(records, projects, gh_owner, client, cache, stop_check=None) ->
         if stop_check is not None and stop_check():
             raise EmailStopReached()
             
-        for chunk in pack_chunks(items, len(map_prompt(slug, []))):
+        for chunk in pack_chunks(items, len(map_prompt(slug, [])), map_tokens or MAP_TOKENS):
             if stop_check is not None and stop_check():
                 raise EmailStopReached()
             result = run_map(client, cache, "email", slug, chunk)
@@ -166,7 +166,7 @@ def digest_email(records, projects, gh_owner, client, cache, stop_check=None) ->
         host_info = None
         if int_facts:
             bodies = {item['id']: item['text'] for item in items}
-            reduce_result = run_reduce(client, cache, "email", slug, int_facts, bodies)
+            reduce_result = run_reduce(client, cache, "email", slug, int_facts, bodies, map_tokens)
             if reduce_result is None:
                 calls_failed += 1
                 project_failed = True
@@ -363,23 +363,4 @@ def render_email_digest(result: dict, records: list[dict], senders_meta: dict) -
     
     # apply line drop
     return apply_line_drop(text)[0]
-
-def vip_senders_json(senders: dict) -> bytes:
-    import json
-    
-    result = {
-        "version": 1,
-        "note": "VIP senders. Addresses are kept on the box only; mail from these senders is flagged vip=true in email/email-index.csv.",
-        "vip_senders": []
-    }
-    
-    for key, meta in sorted(senders.items()):
-        if meta.get("vip"):
-            result["vip_senders"].append({
-                "key": key,
-                "label": meta["label"],
-                "address_count": len(meta.get("addresses", []))
-            })
-    
-    return json.dumps(result, indent=2, sort_keys=True).encode('utf-8') + b'\n'
 

@@ -154,26 +154,37 @@ def has_content_hit(text: str) -> bool:
     return bool(apply_line_drop(text)[1])
 
 
-def scan_tree(root: str) -> List[Tuple[str, str]]:
+def scan_tree(root: str, allow_content_paths=frozenset()) -> List[Tuple[str, str]]:
+    """
+    Walk ``root`` and report files that violate name or content rules.
+
+    ``allow_content_paths`` is a set of relative paths (using '/' separators)
+    that are exempt from content checks. Name checks are still applied.
+    """
     results = []
     for dirpath, _, filenames in os.walk(root, followlinks=False):
         for filename in filenames:
             rel_path = os.path.relpath(os.path.join(dirpath, filename), root).replace(os.sep, "/")
             basename = os.path.basename(rel_path)
 
-            # Check name rules
+            # Name rule check
             if secret_rules.secret_name_rule(basename) or export_deny.denied_name_rule(basename):
                 results.append((rel_path, "name"))
-            else:
-                # Read file content
-                try:
-                    with open(os.path.join(dirpath, filename), 'rb') as f:
-                        data = f.read()
-                        if b'\x00' in data:
-                            continue  # Skip files containing NUL bytes
-                        text = data.decode('utf-8')
-                        if has_content_hit(text):
-                            results.append((rel_path, "content"))
-                except (UnicodeDecodeError, ValueError, OSError):
-                    pass  # Skip non-UTF-8 files and other errors
+                continue
+
+            # Content rule check (skip if path is explicitly allowed)
+            if rel_path in allow_content_paths:
+                continue
+
+            # Read file content
+            try:
+                with open(os.path.join(dirpath, filename), 'rb') as f:
+                    data = f.read()
+                    if b'\x00' in data:
+                        continue  # Skip binary files
+                    text = data.decode('utf-8')
+                    if has_content_hit(text):
+                        results.append((rel_path, "content"))
+            except (UnicodeDecodeError, ValueError, OSError):
+                pass  # Skip non‑UTF‑8 files and other errors
     return sorted(results)

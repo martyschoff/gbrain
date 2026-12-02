@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from export_deny import denied_content, denied_name
 from secret_rules import secret_content, secret_name
 from line_drop import apply_line_drop, has_content_hit, scan_tree
+from vip_export import VIP_EXPORT_PATH
 import run_lock
 import export_v2
 import chat_digest
@@ -459,10 +460,10 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 with open(dest, "wb") as handle:
                     handle.write(payload)
             # check for secret hits
-            hits = scan_tree(staging)
-            non_json_hits = [h for h in hits if not h[0].endswith(".json")]
-            if non_json_hits:
-                sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(non_json_hits))
+            # the one approved exception: addresses may appear only in email/vip-senders.json
+            hits = scan_tree(staging, allow_content_paths=frozenset({VIP_EXPORT_PATH}))
+            if hits:
+                sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
                 return 7
             # swap
             backup = out_dir + ".bak"

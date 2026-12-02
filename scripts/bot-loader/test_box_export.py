@@ -457,31 +457,22 @@ class TestBoxExport(unittest.TestCase):
             output = f.getvalue()
             self.assertIn("stopped: hard stop reached", output)
 
-    def test_secret_guard_with_json_only(self):
-        # Test that only non-json files trigger the guard
+    def _guard_run(self, account_files):
         root = os.path.join(self.temp_dir, "root")
-        os.makedirs(root)
-        profile_path = os.path.join(root, "profile.json")
-        with open(profile_path, "w") as f:
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "profile.json"), "w") as f:
             f.write('{"id":"testbot","name":"Test Bot"}\n')
-        
         out_dir = os.path.join(self.temp_dir, "_box-export")
         cfg = {"export_home": self.export_home}
-        
-        # Mock build_v2 to return a fake result with an account file containing a secret
         with patch('box_export.export_v2.build_v2') as mock_build_v2:
             mock_result = MagicMock()
             mock_result.bot_files = {}
             mock_result.bot_meta = {}
-            mock_result.account_files = {
-                "projects/x.json": b'{"token":"' + ("gh" + "p_" + "A" * 36).encode() + b'"}'
-            }
+            mock_result.account_files = account_files
             mock_result.box_files = {}
             mock_result.calls = 0
             mock_result.stale = []
             mock_build_v2.return_value = mock_result
-            
-            # Mock run_lock functions to avoid actual locking
             with patch('box_export.run_lock.stop_instant') as mock_stop_instant, \
                  patch('box_export.run_lock.catchup_refusal') as mock_catchup_refusal, \
                  patch('box_export.run_lock.acquire') as mock_acquire, \
@@ -489,23 +480,26 @@ class TestBoxExport(unittest.TestCase):
                 mock_stop_instant.return_value = datetime.now(timezone.utc)
                 mock_catchup_refusal.return_value = None
                 mock_acquire.return_value = MagicMock()
-                
-                # Mock scan_tree to return a secret hit in the staged output (but it's .json)
-                with patch('box_export.scan_tree') as mock_scan_tree:
-                    mock_scan_tree.return_value = [("projects/x.json", "content")]
-                    
-                    f = io.StringIO()
-                    with redirect_stderr(f):
-                        exit_code = box_export.export_tree(
-                            {"testbot": root}, out_dir, False, "testaccount", cfg
-                        )
-                    
-                    # Should succeed because .json files are ignored by the guard
-                    self.assertEqual(exit_code, 0)
-                    before = {os.path.join(d, n): open(os.path.join(d, n), "rb").read() for d, _, ns in os.walk(out_dir) for n in ns}
-                    mock_scan_tree.return_value = [("projects/y.md", "content")]
-                    with redirect_stderr(io.StringIO()):
-                        exit_code = box_export.export_tree({"testbot": root}, out_dir, False, "testaccount", cfg)
-                    self.assertEqual(exit_code, 7)
-                    after = {os.path.join(d, n): open(os.path.join(d, n), "rb").read() for d, _, ns in os.walk(out_dir) for n in ns}
-                    self.assertEqual(before, after)
+                with redirect_stderr(io.StringIO()):
+                    return box_export.export_tree({"testbot": root}, out_dir, False, "testaccount", cfg), out_dir
+
+    def test_secret_guard_covers_json_and_scopes_vip_exception(self):
+        addr = b"alice.demo@example.test"
+        vip = b'{"vip_senders": [{"addresses": ["' + addr + b'"]}]}\n'
+        # the one approved exception: addresses inside email/vip-senders.json only
+        code, out_dir = self._guard_run({"email/vip-senders.json": vip})
+        self.assertEqual(code, 0)
+        self.assertIn(addr, open(os.path.join(out_dir, "email", "vip-senders.json"), "rb").read())
+        # the same address in any other file is refused (exit 7), .json included
+        # (.md/.csv account files are line-dropped first, so their address lines vanish instead)
+        for rel in ("projects/x.json", "email/vip-senders.json.bak", "x/email/vip-senders.json"):
+            with self.subTest(rel=rel):
+                code, _ = self._guard_run({"email/vip-senders.json": vip, rel: b"contact " + addr + b" now\n"})
+                self.assertEqual(code, 7)
+                self.assertFalse(os.path.exists(os.path.join(out_dir, *rel.split("/"))))  # refused: previous tree kept
+        code, out_dir = self._guard_run({"email/vip-senders.json": vip, "email/notes.md": b"keep\ncontact " + addr + b" now\n"})
+        self.assertEqual(code, 0)
+        self.assertEqual(open(os.path.join(out_dir, "email", "notes.md"), "rb").read(), b"keep\n")
+        # a secret in a .json file is refused too
+        code, _ = self._guard_run({"projects/x.json": b'{"token":"' + ("gh" + "p_" + "A" * 36).encode() + b'"}'})
+        self.assertEqual(code, 7)

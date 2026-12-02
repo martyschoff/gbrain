@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import fcntl
+import time
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from dataclasses import dataclass
 ZONE = ZoneInfo("America/New_York")
 STALE_GRACE = timedelta(minutes=15)
 MIN_REMAINING = timedelta(hours=2, minutes=30)
+GUARD_TIMEOUT_S = 30.0
 
 
 def stop_instant(start: datetime) -> datetime:
@@ -119,7 +121,7 @@ def classify(data, mtime, now, pid_alive_fn=None) -> str:
     return "held"
 
 
-def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None, now: datetime | None = None, log=None) -> Lock | None:
+def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None, now: datetime | None = None, log=None, guard_timeout_s: float | None = None) -> Lock | None:
     if log is None:
         def log(msg):
             print(msg, file=sys.stderr)
@@ -133,7 +135,20 @@ def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None,
     
     guard_fd = os.open(path + ".guard", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(guard_fd, fcntl.LOCK_EX)
+        if guard_timeout_s is None:
+            guard_timeout_s = GUARD_TIMEOUT_S
+        
+        deadline = time.monotonic() + guard_timeout_s
+        while True:
+            try:
+                fcntl.flock(guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    log("lock_error reason=guard_timeout")  # the finally below closes guard_fd
+                    return None
+                time.sleep(0.1)
+        
         for attempt in range(3):
             try:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -237,4 +252,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
-

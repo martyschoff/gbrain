@@ -353,7 +353,8 @@ class TestExportV2(unittest.TestCase):
         # Check VIP senders file contains "pat" but not "@"
         vip_senders = result.account_files["email/vip-senders.json"].decode()
         self.assertIn("pat", vip_senders)
-        self.assertNotIn("@", vip_senders)
+        self.assertIn("fictional.demo.user0002@" + "gmail.com", vip_senders)  # VIP addresses are allowed in this one file
+        self.assertNotIn("rob@example.org", vip_senders)
         
         # Check email index has a row with vip true
         email_index = result.account_files["email/email-index.csv"].decode()
@@ -442,7 +443,8 @@ class TestExportV2(unittest.TestCase):
         vip_senders = result.account_files["email/vip-senders.json"].decode()
         self.assertIn("pat", vip_senders)
         self.assertIn("quinn", vip_senders)
-        self.assertNotIn("@", vip_senders)
+        self.assertIn("fictional.demo.user0002@" + "gmail.com", vip_senders)  # VIP addresses are allowed in this one file
+        self.assertNotIn("rob@example.org", vip_senders)
         
         # Check email index has rows for pat (vip=true) and rob (vip=false)
         email_index = result.account_files["email/email-index.csv"].decode()
