@@ -12,6 +12,7 @@ from line_drop import apply_line_drop, has_content_hit
 PROMPT_VERSION = 1
 MAP_TOKENS = 24000
 SUMMARY_TIMEOUT_S = 60
+SUMMARY_MAX_OUTPUT_TOKENS = 1024  # caps runaway fact lists; observed uncapped calls ran to the context limit
 SUMMARY_BUDGET_S = 480
 LEXICON = ("decided","decision","bought","purchase","ordered","design","designed")
 
@@ -241,7 +242,7 @@ class SummaryClient:
             "model": host["model"],
             "messages": [{"role":"user","content": prompt}],
             "stream": False,
-            "options": {"temperature": 0, "num_ctx": 32768}
+            "options": {"temperature": 0, "num_ctx": 32768, "num_predict": SUMMARY_MAX_OUTPUT_TOKENS}
         }
         req = urllib.request.Request(url, data=json.dumps(data).encode(), headers={"Content-Type": "application/json"}, method="POST")
         try:
