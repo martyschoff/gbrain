@@ -11,6 +11,7 @@ from line_drop import has_content_hit
 PROMPT_VERSION = 1
 MAP_TOKENS = 6000  # map chunk size in est. tokens (chars/4); config key map_chunk_tokens overrides, see summary_config.py
 SUMMARY_TIMEOUT_S = 60
+MIN_CALL_TIMEOUT_S = 1.0
 SUMMARY_MAX_OUTPUT_TOKENS = 1024  # caps runaway fact lists; observed uncapped calls ran to the context limit
 SUMMARY_BUDGET_S = 480
 LEXICON = ("decided","decision","bought","purchase","ordered","design","designed")
@@ -279,8 +280,15 @@ class SummaryClient:
                 loaded = self.ps_fn(host)
                 if loaded and host["model"] not in loaded:
                     continue
+                if self.deadline is not None:
+                    left = self.deadline - self._clock()
+                    if left < MIN_CALL_TIMEOUT_S:
+                        return None
+                    timeout = min(self.timeout, left)
+                else:
+                    timeout = self.timeout
                 self.calls += 1
-                text = self.call_fn(host, prompt, self.timeout)
+                text = self.call_fn(host, prompt, timeout)
                 return (text, host)
             except Exception:
                 continue

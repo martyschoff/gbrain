@@ -5,11 +5,10 @@ import shutil
 import unittest
 import io
 from contextlib import redirect_stderr
-from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock
 
 import run_log
-from email_collect import collect
+from email_collect import collect, main as collect_main
 import test_box_export as tbe  # box_export module is loaded there as box_export
 
 box_export = tbe.box_export
@@ -73,6 +72,7 @@ class TestExportRunLog(unittest.TestCase):
 
     def test_lock_held_writes_line(self):
         with patch("box_export.run_lock.acquire", return_value=None), \
+             patch("box_export.run_lock.fail_reason", return_value="lock_held"), \
              redirect_stderr(io.StringIO()):
             code = box_export.export_tree({"testbot": self.root}, self.out_dir, False, "testaccount", self.cfg)
         self.assertEqual(code, 5)
@@ -123,6 +123,85 @@ class TestExportRunLog(unittest.TestCase):
         self.assertEqual(code, 7)
         data = self._last()
         self.assertEqual((data["status"], data["reason"], data["mode"]), ("failed", "secret_guard", "snapshot"))
+
+
+    def _cli_collect_inputs(self):
+        inbox = os.path.join(self.temp_dir, "email-inbox")
+        os.makedirs(inbox)
+        senders = os.path.join(self.temp_dir, "senders.json")
+        with open(senders, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "senders": {"ann": {"addresses": ["ann@example.org"], "confirmed": True}}}, f)
+        inp = os.path.join(self.temp_dir, "input.jsonl")
+        with open(inp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "gmail_id": "18c0000000000001",
+                "thread_id": "thread123",
+                "internal_date_ms": 1234567890,
+                "from": "Ann <ann@example.org>",
+                "labels": [],
+            }) + "\n")
+        lock = os.path.join(self.export_home, "locks", "x.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        return ["collect", "--senders", senders, "--inbox", inbox, "--lock", lock,
+                "--mode", "incremental", "--input", inp, "--account", "testaccount"]
+
+    def test_collect_cli_writes_run_log(self):
+        argv = self._cli_collect_inputs()
+        with redirect_stderr(io.StringIO()):
+            rc = collect_main(argv)
+        self.assertEqual(rc, 0)
+        # inbox is <temp>/email-inbox, so default path is <temp>/logs/runs.jsonl
+        path = os.path.join(self.temp_dir, "logs", "runs.jsonl")
+        self.assertTrue(os.path.exists(path))
+        data = json.loads(open(path).read().splitlines()[-1])
+        self.assertEqual((data["mode"], data["status"], data["writer"], data["account"]),
+                         ("email-incremental", "ok", "collector", "testaccount"))
+        self.assertGreaterEqual(data["added"], 1)
+
+    def test_collect_cli_honours_env(self):
+        argv = self._cli_collect_inputs()
+        override = os.path.join(self.temp_dir, "custom-runs.jsonl")
+        with patch.dict(os.environ, {"GBRAIN_BOX_EXPORT_RUNLOG": override}), redirect_stderr(io.StringIO()):
+            rc = collect_main(argv)
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(override))
+        data = json.loads(open(override).read().splitlines()[-1])
+        self.assertEqual((data["mode"], data["status"], data["writer"], data["account"]),
+                         ("email-incremental", "ok", "collector", "testaccount"))
+        self.assertGreaterEqual(data["added"], 1)
+
+
+    def test_build_v2_exception_writes_line(self):
+        with patch("box_export.export_v2.build_v2", side_effect=RuntimeError("boom")), \
+             patch("box_export.run_lock.acquire", return_value=MagicMock()), \
+             patch("box_export.run_lock.release"), \
+             redirect_stderr(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                box_export.export_tree({"testbot": self.root}, self.out_dir, False, "testaccount", self.cfg)
+        data = self._last()
+        self.assertEqual((data["status"], data["reason"], data["mode"]), ("failed", "exception", "snapshot"))
+
+    def test_bad_summary_config_writes_line(self):
+        cfg_path = os.path.join(self.temp_dir, "box-export.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "export_home": self.export_home,
+                "bots": {"testbot": self.root},
+                "summary_timeout_catchup_s": -1,
+            }, f)
+        with self.assertRaises(ValueError), redirect_stderr(io.StringIO()):
+            box_export.main([cfg_path, "--out", self.out_dir, "--account", "testaccount"])
+        data = self._last()
+        self.assertEqual((data["status"], data["reason"]), ("failed", "exception"))
+
+    def test_guard_timeout_reason(self):
+        with patch("box_export.run_lock.acquire", return_value=None), \
+             patch("box_export.run_lock.fail_reason", return_value="guard_timeout"), \
+             redirect_stderr(io.StringIO()):
+            code = box_export.export_tree({"testbot": self.root}, self.out_dir, False, "testaccount", self.cfg)
+        self.assertEqual(code, 5)
+        data = self._last()
+        self.assertEqual((data["status"], data["reason"]), ("skipped", "guard_timeout"))
 
 
 if __name__ == "__main__":

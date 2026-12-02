@@ -22,6 +22,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -375,135 +376,146 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
     _start = run_log.now_et()
     def _rl(status, reason="", added=0, updated=0, skipped=0):
         run_log.write_export_run(cfg, account, catch_up, status, reason, added, updated, skipped, _start)
-    if dry_run:
-        for name in bots:
-            files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp)
-            missing_note = " missing=1" if missing else ""
-            sys.stdout.write("dry-run bot %s files=%s secrets_skipped=%s lines_dropped=%s%s\n" % (name, len(files) - 1 if files is not None and "manifest.json" in files else 0, secrets, dropped, missing_note))
-        _rl("ok")
-        return 0
-    now = datetime.now(timezone.utc)
-    lock_path = os.path.join(cfg["export_home"], "locks", account + ".lock")
-    catch_up = catch_up or False
-    if catch_up:
-        stop = run_lock.stop_instant(now)
-        refusal = run_lock.catchup_refusal(now, stop)
-        if refusal:
-            sys.stderr.write("catch-up refused: %s\n" % refusal)
-            _rl("refused", "catchup_window")
-            return 4
-    else:
-        stop = now + timedelta(seconds=chat_digest.SUMMARY_BUDGET_S + 900)
-    lock = run_lock.acquire(lock_path, "catch-up" if catch_up else "snapshot", stop)
-    if lock is None:
-        sys.stderr.write("skipped: account lock held\n")
-        _rl("skipped", "lock_held")
-        return 5
     try:
+        if dry_run:
+            for name in bots:
+                files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp)
+                missing_note = " missing=1" if missing else ""
+                sys.stdout.write("dry-run bot %s files=%s secrets_skipped=%s lines_dropped=%s%s\n" % (name, len(files) - 1 if files is not None and "manifest.json" in files else 0, secrets, dropped, missing_note))
+            _rl("ok")
+            return 0
+        now = datetime.now(timezone.utc)
+        lock_path = os.path.join(cfg["export_home"], "locks", account + ".lock")
+        catch_up = catch_up or False
+        if catch_up:
+            stop = run_lock.stop_instant(now)
+            refusal = run_lock.catchup_refusal(now, stop)
+            if refusal:
+                sys.stderr.write("catch-up refused: %s\n" % refusal)
+                _rl("refused", "catchup_window")
+                return 4
+        else:
+            stop = now + timedelta(seconds=chat_digest.SUMMARY_BUDGET_S + 900)
+        lock = run_lock.acquire(lock_path, "catch-up" if catch_up else "snapshot", stop)
+        if lock is None:
+            reason = run_lock.fail_reason() or "lock_held"
+            if not re.match(r"^[a-z0-9_]{1,40}$", reason):
+                reason = "lock_held"
+            sys.stderr.write("skipped: account lock held\n" if reason == "lock_held" else "skipped: %s\n" % reason)
+            _rl("skipped", reason)
+            return 5
         try:
-            stop_check = (lambda: datetime.now(timezone.utc) >= stop) if catch_up else None
-            v2 = export_v2.build_v2(bots, cfg, out_dir, account, catch_up=catch_up, stop_check=stop_check)
-        except export_v2.StopReached:
-            sys.stderr.write("stopped: hard stop reached; previous tree kept; publish skipped\n")
-            _rl("stopped", "stop_reached")
-            return 6
-        built = []
-        for name in bots:
-            files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=v2.bot_files.get(name), extra_meta=v2.bot_meta.get(name))
-            content_count = 0 if files is None else len(files) - (1 if "manifest.json" in files else 0)
-            built.append((name, files, content_count, secrets, dropped, missing))
-        parent = os.path.dirname(os.path.abspath(out_dir)) or "."
-        os.makedirs(parent, exist_ok=True)
-        staging = tempfile.mkdtemp(prefix=".box-export.", dir=parent)
-        try:
-            for name, files, _copied, _secrets, _dropped, missing in built:
-                if missing or files is None:
-                    continue
-                for rel, payload in files.items():
-                    dest = os.path.join(staging, name, *rel.split("/"))
+            try:
+                stop_check = (lambda: datetime.now(timezone.utc) >= stop) if catch_up else None
+                deadline = None
+                if catch_up:
+                    deadline = time.monotonic() + max(0.0, (stop - datetime.now(timezone.utc)).total_seconds())
+                v2 = export_v2.build_v2(bots, cfg, out_dir, account, catch_up=catch_up, stop_check=stop_check, deadline=deadline)
+            except export_v2.StopReached:
+                sys.stderr.write("stopped: hard stop reached; previous tree kept; publish skipped\n")
+                _rl("stopped", "stop_reached")
+                return 6
+            built = []
+            for name in bots:
+                files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=v2.bot_files.get(name), extra_meta=v2.bot_meta.get(name))
+                content_count = 0 if files is None else len(files) - (1 if "manifest.json" in files else 0)
+                built.append((name, files, content_count, secrets, dropped, missing))
+            parent = os.path.dirname(os.path.abspath(out_dir)) or "."
+            os.makedirs(parent, exist_ok=True)
+            staging = tempfile.mkdtemp(prefix=".box-export.", dir=parent)
+            try:
+                for name, files, _copied, _secrets, _dropped, missing in built:
+                    if missing or files is None:
+                        continue
+                    for rel, payload in files.items():
+                        dest = os.path.join(staging, name, *rel.split("/"))
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        with open(dest, "wb") as handle:
+                            handle.write(payload)
+                # account-level files
+                account_files = []
+                for rel, payload in v2.account_files.items():
+                    # line-drop account files once more
+                    if not rel.endswith((".md", ".csv")):
+                        account_files.append(rel)
+                        continue
+                    text, lines = apply_line_drop(payload.decode("utf-8"))
+                    if len(lines) > 0:
+                        v2.account_files[rel] = text.encode("utf-8")
+                    account_files.append(rel)
+                # zip cap check
+                all_files = {}
+                for name, files, _copied, _secrets, _dropped, missing in built:
+                    if missing or files is None:
+                        continue
+                    for rel, payload in files.items():
+                        all_files[name + "/" + rel] = payload
+                for rel, payload in v2.account_files.items():
+                    all_files[rel] = payload
+                zip_size = export_v2.zip_size(all_files)
+                if zip_size > export_v2.ZIP_CAP and "email/email-index.csv" in all_files:
+                    # parse and trim email index
+                    try:
+                        text = all_files["email/email-index.csv"].decode("utf-8")
+                        rows = list(csv.DictReader(io.StringIO(text)))
+                        today_yyyy_mm_dd = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+                        trimmed_rows = email_digest.trim_rows(rows, today_yyyy_mm_dd)
+                        csv_bytes = email_digest.index_csv(trimmed_rows)
+                        all_files["email/email-index.csv"] = csv_bytes
+                        # store back the trimmed bytes into v2.account_files
+                        v2.account_files["email/email-index.csv"] = csv_bytes
+                        zip_size = export_v2.zip_size(all_files)
+                    except Exception:
+                        pass
+                if zip_size > export_v2.ZIP_CAP:
+                    sys.stderr.write("oversize: export zip would exceed %d bytes; publisher will refuse\n" % export_v2.ZIP_CAP)
+                # stage account files
+                for rel, payload in v2.account_files.items():
+                    dest = os.path.join(staging, rel)
                     os.makedirs(os.path.dirname(dest), exist_ok=True)
                     with open(dest, "wb") as handle:
                         handle.write(payload)
-            # account-level files
-            account_files = []
-            for rel, payload in v2.account_files.items():
-                # line-drop account files once more
-                if not rel.endswith((".md", ".csv")):
-                    account_files.append(rel)
-                    continue
-                text, lines = apply_line_drop(payload.decode("utf-8"))
-                if len(lines) > 0:
-                    v2.account_files[rel] = text.encode("utf-8")
-                account_files.append(rel)
-            # zip cap check
-            all_files = {}
-            for name, files, _copied, _secrets, _dropped, missing in built:
-                if missing or files is None:
-                    continue
-                for rel, payload in files.items():
-                    all_files[name + "/" + rel] = payload
-            for rel, payload in v2.account_files.items():
-                all_files[rel] = payload
-            zip_size = export_v2.zip_size(all_files)
-            if zip_size > export_v2.ZIP_CAP and "email/email-index.csv" in all_files:
-                # parse and trim email index
-                try:
-                    text = all_files["email/email-index.csv"].decode("utf-8")
-                    rows = list(csv.DictReader(io.StringIO(text)))
-                    today_yyyy_mm_dd = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
-                    trimmed_rows = email_digest.trim_rows(rows, today_yyyy_mm_dd)
-                    csv_bytes = email_digest.index_csv(trimmed_rows)
-                    all_files["email/email-index.csv"] = csv_bytes
-                    # store back the trimmed bytes into v2.account_files
-                    v2.account_files["email/email-index.csv"] = csv_bytes
-                    zip_size = export_v2.zip_size(all_files)
-                except Exception:
-                    pass
-            if zip_size > export_v2.ZIP_CAP:
-                sys.stderr.write("oversize: export zip would exceed %d bytes; publisher will refuse\n" % export_v2.ZIP_CAP)
-            # stage account files
-            for rel, payload in v2.account_files.items():
-                dest = os.path.join(staging, rel)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, "wb") as handle:
-                    handle.write(payload)
-            # check for secret hits
-            # the one approved exception: addresses may appear only in email/vip-senders.json
-            hits = scan_tree(staging, allow_content_paths=frozenset({VIP_EXPORT_PATH}))
-            if hits:
-                sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
-                _rl("failed", "secret_guard")
-                return 7
-            # swap
-            backup = out_dir + ".bak"
-            if os.path.isdir(backup):
-                shutil.rmtree(backup)
-            if os.path.isdir(out_dir):
-                os.rename(out_dir, backup)
-            os.rename(staging, out_dir)
-            staging = None
-            # write box files
-            for path, payload in v2.box_files.items():
-                dir_path = os.path.dirname(path)
-                os.makedirs(dir_path, mode=0o700, exist_ok=True)
-                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
-                    handle.write(payload)
+                # check for secret hits
+                # the one approved exception: addresses may appear only in email/vip-senders.json
+                hits = scan_tree(staging, allow_content_paths=frozenset({VIP_EXPORT_PATH}))
+                if hits:
+                    sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
+                    _rl("failed", "secret_guard")
+                    return 7
+                # swap
+                backup = out_dir + ".bak"
+                if os.path.isdir(backup):
+                    shutil.rmtree(backup)
+                if os.path.isdir(out_dir):
+                    os.rename(out_dir, backup)
+                os.rename(staging, out_dir)
+                staging = None
+                # write box files
+                for path, payload in v2.box_files.items():
+                    dir_path = os.path.dirname(path)
+                    os.makedirs(dir_path, mode=0o700, exist_ok=True)
+                    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+                        handle.write(payload)
+            finally:
+                if staging and os.path.isdir(staging):
+                    shutil.rmtree(staging)
+            for name, _files, copied, secrets, dropped, missing in built:
+                missing_note = " missing=1" if missing else ""
+                carried_note = " carried=1" if _files is not None and "manifest.json" in _files and json.loads(_files["manifest.json"].decode("utf-8")).get("carried_forward") else ""
+                sys.stdout.write("bot %s files=%s secrets_skipped=%s lines_dropped=%s%s%s\n" % (name, copied, secrets, dropped, missing_note, carried_note))
+            sys.stdout.write("account files=%d calls=%d stale=%d\n" % (len(account_files), v2.calls, len(v2.stale)))
+            carried = sum(1 for _n, _f, *_rest in built if _f is not None and "manifest.json" in _f and json.loads(_f["manifest.json"].decode()).get("carried_forward"))
+            secrets = sum(s for _n, _f, _c, s, *r in built)
+            missing = sum(1 for _n, _f, _c, _s, _d, m in built if m)
+            added = len(account_files) + sum((len(_f) if _f else 0) for _n, _f, *_r in built)
+            _rl("ok", added=added, updated=carried, skipped=secrets + missing + len(v2.stale))
+            return 0
         finally:
-            if staging and os.path.isdir(staging):
-                shutil.rmtree(staging)
-        for name, _files, copied, secrets, dropped, missing in built:
-            missing_note = " missing=1" if missing else ""
-            carried_note = " carried=1" if _files is not None and "manifest.json" in _files and json.loads(_files["manifest.json"].decode("utf-8")).get("carried_forward") else ""
-            sys.stdout.write("bot %s files=%s secrets_skipped=%s lines_dropped=%s%s%s\n" % (name, copied, secrets, dropped, missing_note, carried_note))
-        sys.stdout.write("account files=%d calls=%d stale=%d\n" % (len(account_files), v2.calls, len(v2.stale)))
-        carried = sum(1 for _n, _f, *_rest in built if _f is not None and "manifest.json" in _f and json.loads(_f["manifest.json"].decode()).get("carried_forward"))
-        secrets = sum(s for _n, _f, _c, s, *r in built)
-        missing = sum(1 for _n, _f, _c, _s, _d, m in built if m)
-        added = len(account_files) + sum((len(_f) if _f else 0) for _n, _f, *_r in built)
-        _rl("ok", added=added, updated=carried, skipped=secrets + missing + len(v2.stale))
-        return 0
-    finally:
-        run_lock.release(lock)
+            run_lock.release(lock)
+
+    except Exception:
+        _rl("failed", "exception")
+        raise
 
 
 def allowlisted_feed(root):
@@ -626,7 +638,28 @@ def main(argv):
     if args.catch_up and args.fail_closed:
         raise SystemExit("config: --catch-up is not valid with --fail-closed")
     bots = load_bots(args.config)
-    cfg = export_v2.load_v2_config(args.config)
+    _cfg_start = run_log.now_et()
+    try:
+        cfg = export_v2.load_v2_config(args.config)
+    except Exception:
+        home = ""
+        try:
+            with open(args.config, encoding="utf-8") as handle:
+                raw = json.load(handle)
+            home = os.path.expanduser(raw.get("export_home") or "~/gbrain-export")
+        except Exception:
+            home = ""
+        if home:
+            run_log.write_export_run(
+                {"export_home": home},
+                (args.account or "").strip(),
+                bool(args.catch_up),
+                "failed",
+                "exception",
+                0, 0, 0,
+                _cfg_start,
+            )
+        raise
     if args.fail_closed:
         if args.source is None or args.source.strip() == "" or not BOT_SLUG.match(args.source.strip()):
             raise SystemExit("config: --fail-closed requires --source as a lowercase slug")

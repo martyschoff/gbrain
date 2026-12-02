@@ -60,6 +60,9 @@ def make_record(**fields):
 
 
 def default_path(export_home: str) -> str:
+    env = os.environ.get("GBRAIN_BOX_EXPORT_RUNLOG")
+    if env:
+        return env
     return os.path.join(export_home, "logs", "runs.jsonl")
 
 

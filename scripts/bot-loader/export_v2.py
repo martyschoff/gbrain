@@ -544,6 +544,7 @@ def build_v2(
     *,
     catch_up: bool,
     stop_check: Callable[[], bool] | None = None,
+    deadline: float | None = None,
     client: SummaryClient | None = None,
     now: datetime | None = None,
     log: Callable[[str], None] | None = None,
@@ -560,10 +561,12 @@ def build_v2(
 
     # Initialise client & cache
     map_limit = map_tokens(cfg)
+    if deadline is None and not catch_up:
+        deadline = time.monotonic() + SUMMARY_BUDGET_S
     client = client or SummaryClient(
         cfg["summary_hosts"],
         timeout=summary_timeout(catch_up, cfg),
-        deadline=None if catch_up else time.monotonic() + SUMMARY_BUDGET_S,
+        deadline=deadline,
     )
     cache = SummaryCache(os.path.join(cfg["export_home"], "summary-cache"))
 

@@ -345,30 +345,32 @@ def collect(inbox_dir: str, messages: list[dict], senders: dict, mode: str, lock
 
 def main(argv: list[str]) -> int:
     import argparse
-    
+
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest='command')
-    
+
     query_parser = subparsers.add_parser('query')
     query_parser.add_argument('--senders', required=True)
     query_parser.add_argument('--inbox', required=True)
-    
+
     collect_parser = subparsers.add_parser('collect')
     collect_parser.add_argument('--senders', required=True)
     collect_parser.add_argument('--inbox', required=True)
     collect_parser.add_argument('--lock', required=True)
     collect_parser.add_argument('--mode', choices=['incremental', 'backfill'], required=True)
     collect_parser.add_argument('--input', required=True)
-    
+    collect_parser.add_argument('--account', default="")
+    collect_parser.add_argument('--run-log', default="")
+
     args = parser.parse_args(argv)
-    
+
     if args.command == "query":
         watermark = read_watermark(args.inbox)
         senders = load_senders(args.senders)
         address_map, _, _ = build_matcher(senders)
         result = incremental_queries(watermark, address_map)
         print(json.dumps(result))
-        
+
     elif args.command == "collect":
         with open(args.input, 'r') as f:
             messages = []
@@ -381,23 +383,35 @@ def main(argv: list[str]) -> int:
                     messages.append(msg)
                 except json.JSONDecodeError:
                     continue
-                    
+
         senders = load_senders(args.senders)
+
+        if args.run_log:
+            run_log_path = args.run_log
+        elif os.environ.get("GBRAIN_BOX_EXPORT_RUNLOG"):
+            run_log_path = os.environ["GBRAIN_BOX_EXPORT_RUNLOG"]
+        else:
+            inbox_dir = os.path.abspath(args.inbox)
+            export_home = os.path.dirname(inbox_dir)
+            run_log_path = run_log.default_path(export_home)
+
         report = collect(
             args.inbox,
             messages,
             senders,
             args.mode,
-            args.lock
+            args.lock,
+            run_log_path=run_log_path,
+            account=args.account,
         )
         print(json.dumps(report))
-        
-        # Return 3 if skipped or refused
+
         if "skipped" in report or "refused" in report:
             return 3
         return 0
-        
+
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

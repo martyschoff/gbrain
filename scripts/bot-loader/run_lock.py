@@ -121,6 +121,13 @@ def classify(data, mtime, now, pid_alive_fn=None) -> str:
     return "held"
 
 
+_last_fail_reason = ""
+
+
+def fail_reason() -> str:
+    return _last_fail_reason
+
+
 def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None, now: datetime | None = None, log=None, guard_timeout_s: float | None = None) -> Lock | None:
     if log is None:
         def log(msg):
@@ -131,6 +138,9 @@ def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None,
     if pid is None:
         pid = os.getpid()
     
+    global _last_fail_reason
+    _last_fail_reason = ""
+
     os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
     
     guard_fd = os.open(path + ".guard", os.O_CREAT | os.O_RDWR, 0o600)
@@ -146,6 +156,7 @@ def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None,
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     log("lock_error reason=guard_timeout")  # the finally below closes guard_fd
+                    _last_fail_reason = "guard_timeout"
                     return None
                 time.sleep(0.1)
         
@@ -171,9 +182,11 @@ def acquire(path: str, kind: str, stop_utc: datetime, *, pid: int | None = None,
                     continue
                 if c == "hung":
                     log(f"lock: {data.get('kind')} pid alive past stop+15m (hung); not killed; skipping {kind} tonight")
+                    _last_fail_reason = "lock_hung"
                     return None
                 holder = data.get("kind") if isinstance(data, dict) else "unreadable lock"
                 log(f"lock: held by {holder}; skipping {kind}")
+                _last_fail_reason = "lock_held"
                 return None
             # write lock JSON {pid, pid_start: process_start_ticks(pid), kind, start_utc, stop_utc} to fd, fsync, close
             lock_data = {
