@@ -256,6 +256,21 @@ class TestExportV2(unittest.TestCase):
         self.assertEqual(client1.calls, 1)
         self.assertEqual(client2.calls, total_calls - 1)
         
+    def test_email_step_honours_stop(self):
+        self.create_db()
+        cfg = load_v2_config(self.create_config())
+        bots = self.create_agent_dirs()
+        c0 = FakeClient(cfg["summary_hosts"])
+        build_v2(bots, dict(cfg, export_home=tempfile.mkdtemp(dir=self.tmp)), os.path.join(self.tmp, "o0"), "personalgrok", catch_up=True, client=c0)
+        home = tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(os.path.join(home, "email-inbox", "personalgrok"))
+        with open(os.path.join(home, "email-inbox", "personalgrok", "18c00000000000b1.json"), "w") as f:
+            json.dump({"gmail_id": "18c00000000000b1", "thread_id": "t", "internal_date_ms": 1000, "subject": "kiln", "body": "order the kiln", "direction": "sent", "sender_key": "owner"}, f)
+        c1 = FakeClient(cfg["summary_hosts"])
+        with self.assertRaises(StopReached):
+            build_v2(bots, dict(cfg, export_home=home), os.path.join(self.tmp, "o1"), "personalgrok", catch_up=True, client=c1, stop_check=lambda: c1.calls >= c0.calls)
+        self.assertEqual(c1.calls, c0.calls)
+
     def test_email_functionality(self):
         self.create_db()
         config_path = self.create_config()

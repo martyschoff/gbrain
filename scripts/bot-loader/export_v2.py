@@ -44,6 +44,7 @@ from project_summary import (
 from email_digest import (
     load_inbox,
     digest_email,
+    EmailStopReached,
     index_rows,
     index_csv,
     render_email_digest,
@@ -329,6 +330,7 @@ def _email(
     cache: SummaryCache,
     projects: List[dict],
     gh_owner: str | None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> Tuple[
     List[Any],                     # email usage rows
     dict,                          # result dict from digest_email
@@ -347,7 +349,10 @@ def _email(
     }
 
     if records:
-        result = digest_email(records, projects, gh_owner, client, cache)
+        try:  # the catch-up's hard stop (§11) also bounds the email model calls
+            result = digest_email(records, projects, gh_owner, client, cache, stop_check=stop_check)
+        except EmailStopReached:
+            raise StopReached
     else:
         result = {"by_project": {}, "usage": [], "assignment": {}, "calls_failed": 0}
 
@@ -606,7 +611,7 @@ def build_v2(
     # Email processing (must happen before usage CSVs)
     # ------------------------------------------------------------------- #
     email_usage, email_result, email_index_bytes, vip_bytes, email_box_entry, email_digest_bytes = _email(
-        cfg, account, client, cache, projects, gh_owner
+        cfg, account, client, cache, projects, gh_owner, stop_check
     )
 
     # ------------------------------------------------------------------- #

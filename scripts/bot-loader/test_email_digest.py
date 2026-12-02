@@ -2,10 +2,9 @@ import unittest
 import tempfile
 import os
 import json
-from datetime import datetime
 
 from chat_digest import SummaryCache
-from email_digest import load_inbox, prompt_text, assign_projects, digest_email, index_rows, index_csv, trim_rows, render_email_digest, vip_senders_json
+from email_digest import load_inbox, assign_projects, digest_email, index_rows, trim_rows, render_email_digest, vip_senders_json
 
 class FakeClient:
     def __init__(self):
@@ -205,7 +204,7 @@ class TestEmailDigest(unittest.TestCase):
         
     def test_render_email_digest(self):
         records = []
-        senders_meta = {"alpha": {"label": "Alpha"}}
+        senders_meta = {"alpha": {"label": "Alpha", "vip": True}}
         
         result = {
             "by_project": {},
@@ -230,9 +229,6 @@ class TestEmailDigest(unittest.TestCase):
         ]
         
         projects = [{"slug":"gbrain","repo":"gbrain","prs":[1],"terms":["gbrain"]}]
-        client = FakeClient()
-        cache = tempfile.mkdtemp()
-        
         assignment = assign_projects(records, projects, "test-owner")
         self.assertEqual(assignment["18c0000000000001"], ["gbrain"])
         
@@ -252,10 +248,10 @@ class TestEmailDigest(unittest.TestCase):
         client = FakeClient()
         cache_dir = tempfile.mkdtemp()
         
-        result1 = digest_email(records, projects, "test-owner", client, SummaryCache(cache_dir))
+        digest_email(records, projects, "test-owner", client, SummaryCache(cache_dir))
         calls_before = client.calls
         
-        result2 = digest_email(records, projects, "test-owner", client, SummaryCache(cache_dir))
+        digest_email(records, projects, "test-owner", client, SummaryCache(cache_dir))
         calls_after = client.calls
         
         self.assertEqual(calls_before, calls_after)

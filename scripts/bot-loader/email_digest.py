@@ -3,7 +3,6 @@ import json
 import re
 import hashlib
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 from line_drop import apply_line_drop
 from chat_digest import classify, pack_chunks, run_map, run_reduce, map_prompt
@@ -11,6 +10,9 @@ from model_usage import summary_row, ny_date
 
 EMAIL_INDEX_ZIP_DAYS = 90
 INDEX_COLUMNS = ["date","direction","sender_key","thread_id","gmail_id","project","vip"]
+
+class EmailStopReached(Exception):
+    pass
 
 def load_inbox(inbox_dir: str) -> list[dict]:
     if not os.path.exists(inbox_dir):
@@ -67,7 +69,7 @@ def assign_projects(records, projects, gh_owner) -> dict[str, list[str]]:
         result[gid] = slugs
     return result
 
-def digest_email(records, projects, gh_owner, client, cache) -> dict:
+def digest_email(records, projects, gh_owner, client, cache, stop_check=None) -> dict:
     assignment = assign_projects(records, projects, gh_owner)
     
     # group records by project
@@ -117,6 +119,10 @@ def digest_email(records, projects, gh_owner, client, cache) -> dict:
         facts = []
         int_facts = []
         project_failed = False
+        
+        if stop_check is not None and stop_check():
+            raise EmailStopReached()
+            
         for chunk in pack_chunks(items, len(map_prompt(slug, []))):
             result = run_map(client, cache, "email", slug, chunk)
             if result is None:
@@ -134,6 +140,9 @@ def digest_email(records, projects, gh_owner, client, cache) -> dict:
                 int_facts.append((tuple(ids), fact[1]))
             usage.append(summary_row(max(item['date'] for item in chunk), slug, "email-digest", host_info["model"], host_info["label"]))
         
+        if stop_check is not None and stop_check():
+            raise EmailStopReached()
+            
         # reduce step
         summary = None
         host_info = None
@@ -228,11 +237,21 @@ def render_email_digest(result: dict, records: list[dict], senders_meta: dict) -
     
     # VIP senders section
     text += "## VIP senders\n"
-    if not senders_meta:
+    vip_keys = [k for k, v in senders_meta.items() if v.get('vip')]
+    if not vip_keys:
         text += "- none\n"
     else:
-        for key, meta in sorted(senders_meta.items()):
-            text += f"- {key} ({meta['label']}): 0 messages\n"
+        # Count messages per VIP sender
+        sender_counts = {}
+        for r in records:
+            key = r['sender_key']
+            if key in vip_keys:
+                sender_counts[key] = sender_counts.get(key, 0) + 1
+        
+        for key in sorted(vip_keys):
+            count = sender_counts.get(key, 0)
+            label = senders_meta[key]['label']
+            text += f"- {key} ({label}): {count} messages\n"
     
     # project sections
     by_project = result["by_project"]
@@ -275,16 +294,54 @@ def render_email_digest(result: dict, records: list[dict], senders_meta: dict) -
             text += "\n"
     
     # sender sections
+    gid_to_sender = {r["gmail_id"]: r["sender_key"] for r in records}
+    
+    # Build facts per sender
+    sender_facts = {}
+    for slug in sorted(by_project.keys()):
+        proj = by_project[slug]
+        facts = proj["facts"]
+        for ids, ftext in facts:
+            for gid in ids:
+                sender_key = gid_to_sender.get(gid)
+                if sender_key is not None:
+                    if sender_key not in sender_facts:
+                        sender_facts[sender_key] = []
+                    sender_facts[sender_key].append((slug, ids, ftext))
+    
+    # Emit sections for sender "owner" first, then others
+    text += "## Sender: owner\n"
+    if "owner" in sender_facts and sender_facts["owner"]:
+        seen = set()
+        for slug, ids, ftext in sender_facts["owner"]:
+            fkey = (slug, ids, ftext)
+            if fkey not in seen:
+                seen.add(fkey)
+                ids_str = ", ".join(ids)
+                text += f"- [{slug}] gmail={ids_str} fact={ftext}\n"
+    else:
+        text += "- no facts\n"
+    text += "\n"
+    
     sender_keys = set()
     for r in records:
         sender_keys.add(r['sender_key'])
     
-    text += "## Sender: owner\n"
-    text += "- no facts\n\n"
-    
     for key in sorted(sender_keys):
+        if key == "owner":
+            continue
         text += f"## Sender: {key}\n"
-        text += "- no facts\n\n"
+        if key in sender_facts and sender_facts[key]:
+            seen = set()
+            for slug, ids, ftext in sender_facts[key]:
+                fkey = (slug, ids, ftext)
+                if fkey not in seen:
+                    seen.add(fkey)
+                    ids_str = ", ".join(ids)
+                    text += f"- [{slug}] gmail={ids_str} fact={ftext}\n"
+        else:
+            text += "- no facts\n"
+        text += "\n"
     
     # apply line drop
     return apply_line_drop(text)[0]
