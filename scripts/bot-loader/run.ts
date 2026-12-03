@@ -68,7 +68,7 @@ function boxWarning(directory: string, maxAgeHours: number, now: Date): string |
   return null;
 }
 
-/** A per-bot drop has a `manifest.json` in each bot folder and no top-level `EXPORTED_AT`. */
+/** A per-bot drop has a `manifest.json` in each bot folder. The v2 tree also has a root `EXPORTED_AT` (America/New_York offset or Z; `Date.parse` handles both). */
 function perBotDrop(directory: string): boolean {
   let names: string[] = [];
   try { names = readdirSync(directory); } catch { return false; }
