@@ -23,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import time
+import zipfile
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -371,6 +372,73 @@ def build_bot(bot_id, root, account, stamp, extra_files=None, extra_meta=None):
     return files, secrets[0], dropped[0], False
 
 
+def write_root_zip(out_dir: str, zip_path: str) -> tuple[int, int]:
+    # Create temporary file
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".gbrain-box-export.zip.", dir=os.path.dirname(zip_path))
+    os.close(tmp_fd)
+    
+    try:
+        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            total_entries = 0
+            
+            # Walk the directory tree
+            for root, dirs, files in os.walk(out_dir):
+                # Sort directories and files for deterministic order
+                dirs.sort()
+                files = sorted(files)
+                
+                # Directory entries for sub-directories (never out/ itself); skip symlink dirs
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+                rel_root = os.path.relpath(root, out_dir)
+                if rel_root != ".":
+                    arcdir = rel_root.replace(os.sep, "/") + "/"
+                    info = zipfile.ZipInfo.from_file(root, arcdir)
+                    zipf.writestr(info, b"", compress_type=zipfile.ZIP_DEFLATED)
+                    total_entries += 1
+                
+                # Add file entries
+                for file in files:
+                    file_path = os.path.join(root, file)
+                    rel_path = os.path.relpath(file_path, out_dir).replace(os.sep, "/")
+                    
+                    # Skip symlinks
+                    if os.path.islink(file_path):
+                        continue
+                    
+                    zipf.write(file_path, rel_path, compress_type=zipfile.ZIP_DEFLATED)
+                    total_entries += 1
+            
+            # Set permissions
+            os.chmod(tmp_path, 0o644)
+            
+
+        # Sync to disk after the zip is finalized
+        fd = os.open(tmp_path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        
+        # Atomic replace
+        os.replace(tmp_path, zip_path)
+        
+        # Set mtime to EXPORTED_AT if exists
+        exported_at_path = os.path.join(out_dir, "EXPORTED_AT")
+        if os.path.exists(exported_at_path):
+            mtime = os.path.getmtime(exported_at_path)
+            os.utime(zip_path, (mtime, mtime))
+        
+        return total_entries, os.path.getsize(zip_path)
+    
+    except Exception:
+        # Clean up temp file on error
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
     stamp = ny_stamp()
     _start = run_log.now_et()
@@ -498,6 +566,13 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                     os.makedirs(dir_path, mode=0o700, exist_ok=True)
                     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
                         handle.write(payload)
+                # write zip
+                zip_path = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "gbrain-box-export.zip")
+                try:
+                    n, size = write_root_zip(out_dir, zip_path)
+                    sys.stdout.write("zip entries=%d bytes=%d\n" % (n, size))
+                except Exception as error:
+                    sys.stderr.write("zip: failed to write gbrain-box-export.zip (%s)\n" % type(error).__name__)
             finally:
                 if staging and os.path.isdir(staging):
                     shutil.rmtree(staging)
