@@ -380,13 +380,18 @@ describe('multi-account drops', () => {
     expect(puts.map(p => p.slug)).toContain('account-a/bot-a/chat-digest');
   });
 
-  test('folders without a manifest are skipped quietly, a folder with a bad manifest still warns', async () => {
+  test('account-level folders are skipped quietly, a bot folder without a manifest warns "missing manifest", a bad manifest still warns', async () => {
     const home = temp('gbrain-skip-bad-');
     const share = join(home, 'share');
     const drop = join(share, 'drops', '_box-export');
     write(join(drop, 'bots', 'x.md'), 'bots');
     write(join(drop, 'projects', 'x.md'), 'projects');
     write(join(drop, 'email', 'x.md'), 'email');
+    write(join(drop, 'machines', 'x.md'), 'machines');
+    write(join(drop, 'models', 'x.md'), 'models');
+    write(join(drop, 'routines', 'x.md'), 'routines');
+    write(join(drop, 'repos', 'x.md'), 'repos');
+    write(join(drop, 'model-usage', 'x.md'), 'model-usage');
     writeBot(join(drop, 'bot-a'), 'account-a', 'bot-a', goodFiles('bot-a'));
     mkdirSync(join(drop, 'bot-b'));
     write(join(drop, 'bot-c', 'manifest.json'), '{}');
@@ -395,9 +400,15 @@ describe('multi-account drops', () => {
     expect(result.summaryText).not.toContain('export account-a/bots');
     expect(result.summaryText).not.toContain('export account-a/projects');
     expect(result.summaryText).not.toContain('export account-a/email');
-    expect(result.summaryText).not.toContain('export account-a/bot-b');
+    expect(result.summaryText).not.toContain('export account-a/machines');
+    expect(result.summaryText).not.toContain('export account-a/models');
+    expect(result.summaryText).not.toContain('export account-a/routines');
+    expect(result.summaryText).not.toContain('export account-a/repos');
+    expect(result.summaryText).not.toContain('export account-a/model-usage');
+    expect(result.summaryText).toContain('export account-a/bot-b: missing manifest');
     expect(result.summaryText).toContain('export account-a/bot-c: bad manifest');
     expect(puts.map(p => p.slug)).toContain('account-a/bot-a/memory');
+    expect(puts.map(p => p.slug).some(s => s.includes('bot-b'))).toBe(false);
   });
 
   test('an unknown manifest key imports nothing from that folder', async () => {
@@ -485,11 +496,24 @@ describe('multi-account drops', () => {
     const out = join(home, 'out');
     const wet = spawnSync('python3', [BOX, cfg, '--out', out, '--account', 'account-a'], { encoding: 'utf8' });
     expect(wet.status).toBe(0);
-    for (const name of ['invoice.md', 'outlook.md', 'original.md', 'forward.md', 'reply.md', 'headers.md', 'titled.md', 'titled-blank.md', 'quoted.md', 'indented.md', 'key-real.md', 'key-mixed.md']) {
-      const p = join(out, 'bot-a/notes', name); const text = existsSync(p) ? readFileSync(p, 'utf8') : '';
-      for (const needle of ['Ada Example', 'Pat Example', 'Original Message', 'Forwarded message', ' wrote:', 'not-a-real-value', 'ab12cd34ef56gh78']) {
-        expect(text).not.toContain(needle);
-      }
+    const expected: Record<string, string> = {
+      'invoice.md': '\nA pasted note with no address.\n',
+      'titled.md': 'Invoice follow-up\n',
+      'titled-blank.md': 'Invoice follow-up\n\n',
+      'quoted.md': '',
+      'indented.md': '',
+      'outlook.md': '',
+      'original.md': '\nPlease read the note.\n',
+      'forward.md': '\nA note.\n',
+      'reply.md': 'The invoice is a story.\n',
+      'headers.md': '',
+      'key-real.md': '',
+      'key-mixed.md': '',
+    };
+    for (const [name, content] of Object.entries(expected)) {
+      const p = join(out, 'bot-a/notes', name);
+      expect(existsSync(p)).toBe(true);
+      expect(readFileSync(p, 'utf8')).toBe(content);
     }
     for (const name of ['yaml.md', 'meeting.md', 'point.md', 'table.md', 'twoline.md', 'key-your.md', 'key-x.md', 'key-example.md', 'key-caps.md', 'key-colon.md', 'key-access.md']) {
       expect(existsSync(join(out, 'bot-a/notes', name))).toBe(true);
@@ -717,12 +741,16 @@ describe('multi-account drops', () => {
     expect(memory).toContain('## 2026-11-12');
     expect(memory).toContain('Remember the fake fact.');
     expect(existsSync(join(out, 'bot-a/skills/holdings.md'))).toBe(false);
-    for (const name of ['reach.md', 'body.md', 'paste.md', 'live-key.md']) {
+    const expected: Record<string, string> = {
+      'reach.md': '',
+      'body.md': '\nA note.\n',
+      'paste.md': '\nA note.\n',
+      'live-key.md': '',
+    };
+    for (const [name, content] of Object.entries(expected)) {
       const p = join(out, 'bot-a/notes', name);
-      const text = existsSync(p) ? readFileSync(p, 'utf8') : '';
-      for (const needle of ['010-0199', '@example.com', 'Ada Example', 'not-a-real-value']) {
-        expect(text).not.toContain(needle);
-      }
+      expect(existsSync(p)).toBe(true);
+      expect(readFileSync(p, 'utf8')).toBe(content);
     }
     expect(existsSync(join(out, 'bot-a/notes/sample-key.md'))).toBe(true);
     const routines = readFileSync(join(out, 'bot-a/routines.md'), 'utf8');

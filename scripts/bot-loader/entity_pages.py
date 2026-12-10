@@ -5,6 +5,7 @@ Reads only ``profile.json`` and ``routines.json`` (name and schedule only), the
 prompts or urls.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -18,7 +19,7 @@ ALLOWED_FIELDS = {
     "bot": ["role", "routines"],
     "machine": ["kind"],
     "model": ["host"],
-    "routine": ["schedule", "bot"],
+    "routine": ["schedule"],
     "repo": ["project"],
 }
 
@@ -36,14 +37,16 @@ SKIPPED_TYPES = {
 }
 
 FINANCE_RE = re.compile(
-    r"\b(?:cfo|finance|financial|portfolio|brokerage|holdings?|investments?)\b", re.I)
+    r"\b(?:cfo|finance|financial|portfolio|brokerage|holdings?|investments?"
+    r"|stocks?|etfs?|401k|401\(k\)|banks?|banking|taxes|tax|wealth"
+    r"|trading|crypto)\b", re.I)
 
 EXTRA_PRIVACY = [
-    re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"),        # IPv4
-    re.compile(r"\b(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{1,4}\b"),   # IPv6
-    re.compile(r"\.ts\.net\b", re.I),                                  # tailnet
+    re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?!\d|\.\d)"),       # IPv4
+    re.compile(r"(?<![\w:.])\[?[0-9A-Fa-f:.]{2,}\]?(?![\w:])"),          # IPv6
+    re.compile(r"\.ts\.net\b", re.I),                                      # tailnet
     re.compile(r"\btail[0-9a-f]{4,}\b", re.I),
-    re.compile(r"\b(?:dob|d\.o\.b\.|born|birth\s*day|birthdate|date of birth)\b", re.I),
+    re.compile(r"\b(?:dob|d\.o\.b\.?|born|birth\s*day|birthdate|date of birth)\b", re.I),
 ]
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -62,13 +65,48 @@ def entity_slug(value):
     return slug or None
 
 
+def _is_ipv4_candidate(m):
+    try:
+        ipaddress.IPv4Address(m.group(1))
+        return True
+    except (ValueError, IndexError):
+        return False
+
+
+def _is_ipv6_candidate(m):
+    candidate = m.group(0).strip("[]").rstrip(".:")
+    if not candidate:
+        return False
+    try:
+        ipaddress.IPv6Address(candidate)
+    except ValueError:
+        return False
+    return "::" in candidate or candidate.count(":") == 7
+
+
 def privacy_filter(text):
     """Drop sensitive lines; returns (filtered_text, dropped_line_count)."""
     kept, dropped = apply_line_drop(text)
     out = []
     extra = 0
     for line in kept.splitlines(keepends=True):
-        if any(pattern.search(line) for pattern in EXTRA_PRIVACY):
+        skip = False
+        for pattern in EXTRA_PRIVACY:
+            for m in pattern.finditer(line):
+                if pattern is EXTRA_PRIVACY[0]:
+                    if _is_ipv4_candidate(m):
+                        skip = True
+                        break
+                elif pattern is EXTRA_PRIVACY[1]:
+                    if _is_ipv6_candidate(m):
+                        skip = True
+                        break
+                else:
+                    skip = True
+                    break
+            if skip:
+                break
+        if skip:
             extra += 1
             continue
         out.append(line)
@@ -225,6 +263,60 @@ def _project_refs(cfg):
     return refs
 
 
+def _prune_dangling_links(pages):
+    """Remove frontmatter link values that point to pages not in *pages*."""
+    for path in list(pages):
+        text = pages[path].decode("utf-8")
+        if not text.startswith("---\n"):
+            continue
+        body_start = text.index("\n---\n", 3)
+        if body_start < 0:
+            continue
+        fm_text = text[4:body_start + 1]
+        after_fm = text[body_start + 5:]
+        fm_lines = fm_text.rstrip("\n").split("\n")
+        out = []
+        i = 0
+        changed = False
+        while i < len(fm_lines):
+            line = fm_lines[i]
+            stripped = line.lstrip()
+            if stripped.startswith("routines:") or stripped.startswith("host:"):
+                if ":" in stripped:
+                    key = stripped.split(":", 1)[0].strip()
+                    rest = stripped.split(":", 1)[1].strip()
+                    if rest:
+                        if rest.startswith('"') and rest.endswith('"'):
+                            rest = rest[1:-1]
+                        target = rest + ".md"
+                        if target not in pages:
+                            changed = True
+                            i += 1
+                            continue
+                    else:
+                        j = i + 1
+                        items = []
+                        while j < len(fm_lines) and fm_lines[j].lstrip().startswith("- "):
+                            val = fm_lines[j].lstrip()[2:].strip()
+                            if val.startswith('"') and val.endswith('"'):
+                                val = val[1:-1]
+                            target = val + ".md"
+                            if target not in pages:
+                                changed = True
+                            else:
+                                items.append(fm_lines[j])
+                            j += 1
+                        if items:
+                            out.append(fm_lines[i])
+                            out.extend(items)
+                        i = j
+                        continue
+            out.append(line)
+            i += 1
+        if changed:
+            pages[path] = ("---\n" + "\n".join(out) + "\n---\n" + after_fm).encode("utf-8")
+
+
 def build_entity_pages(bots, cfg, profile_only=()):
     """Build the entity page tree; returns (pages, report)."""
     bots = bots if isinstance(bots, dict) else {}
@@ -255,7 +347,7 @@ def build_entity_pages(bots, cfg, profile_only=()):
                     continue
                 used_routine_slugs.add(rslug)
                 text = render_page("routine", name,
-                                   {"schedule": schedule, "bot": "bots/" + bot_id}, "")
+                                   {"schedule": schedule}, "")
                 filtered, dropped = privacy_filter(text)
                 if dropped:
                     report["dropped_pages"] += 1
@@ -334,6 +426,10 @@ def build_entity_pages(bots, cfg, profile_only=()):
             continue
         pages[path] = filtered.encode("utf-8")
         report["written"][page_type] = report["written"].get(page_type, 0) + 1
+
+    # 6. Prune dangling entity links (routines, host) that point to dropped pages.
+    _prune_dangling_links(pages)
+
     return pages, report
 
 

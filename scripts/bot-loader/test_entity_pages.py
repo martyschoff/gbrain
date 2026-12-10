@@ -183,7 +183,7 @@ class TestEntityPages(unittest.TestCase):
         # routines/alphabot-nightly-digest.md
         fm, body = parse_fm(page_texts["routines/alphabot-nightly-digest.md"])
         self.assertEqual(fm["schedule"], "0 3 * * *")
-        self.assertEqual(fm["bot"], "bots/alphabot")
+        self.assertNotIn("bot", fm)
 
         # models/qwen3-coder-30b.md
         fm, body = parse_fm(page_texts["models/qwen3-coder-30b.md"])
@@ -441,6 +441,174 @@ class TestEntityPages(unittest.TestCase):
 
         # report["collisions"] > 0
         self.assertGreater(report["collisions"], 0)
+
+    def test_privacy_ipv4_sentence_end(self):
+        samples_dropped = [
+            "Host is 192.0.2.20. Check it.",
+            "Runs on 198.51.100.5.",
+            "Host 203.0.113.9."
+        ]
+        samples_kept = [
+            "1.2.3.4.5",
+            "v1.2.3"
+        ]
+
+        for sample in samples_dropped:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertNotIn(sample, kept,
+                             f"privacy_filter did not drop {sample!r}")
+            self.assertGreater(dropped, 0,
+                               f"privacy_filter did not drop {sample!r} (dropped count is 0)")
+
+        for sample in samples_kept:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertIn(sample, kept,
+                          f"privacy_filter incorrectly dropped {sample!r}")
+            self.assertEqual(dropped, 0,
+                             f"privacy_filter incorrectly dropped {sample!r} (dropped count is not 0)")
+
+    def test_privacy_compressed_ipv6(self):
+        samples_dropped = [
+            "fe80::1",
+            "::1",
+            "2001:db8::1",
+            "2001:db8:85a3::8a2e:370:7334",
+            "Server fd7a:115c:a1e0::5 is up",
+            "::ffff:192.0.2.1",
+            "fd7a:115c:a1e0:ab12:4843:cd96:6200:1234"
+        ]
+
+        for sample in samples_dropped:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertNotIn(sample, kept,
+                             f"privacy_filter did not drop {sample!r}")
+            self.assertGreater(dropped, 0,
+                               f"privacy_filter did not drop {sample!r} (dropped count is 0)")
+
+    def test_privacy_dob_dotted(self):
+        samples_dropped = [
+            "D.O.B. 1999",
+            "d.o.b."
+        ]
+        samples_kept = [
+            "Reborn",
+            "newborn"
+        ]
+
+        for sample in samples_dropped:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertNotIn(sample, kept,
+                             f"privacy_filter did not drop {sample!r}")
+            self.assertGreater(dropped, 0,
+                               f"privacy_filter did not drop {sample!r} (dropped count is 0)")
+
+        for sample in samples_kept:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertIn(sample, kept,
+                          f"privacy_filter incorrectly dropped {sample!r}")
+            self.assertEqual(dropped, 0,
+                             f"privacy_filter incorrectly dropped {sample!r} (dropped count is not 0)")
+
+    def test_privacy_colon_strings_kept(self):
+        samples_kept = [
+            "ratio 3:2:1:1",
+            "scheduled 09:00:00:00",
+            "timecode 01:02:03:04",
+            "checks 12:30:45:12 frames",
+            "Daily at 12:30:45",
+            "3:2 ratio",
+            "tailored suit",
+            "detail1234"
+        ]
+
+        for sample in samples_kept:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertIn(sample, kept,
+                          f"privacy_filter incorrectly dropped {sample!r}")
+            self.assertEqual(dropped, 0,
+                             f"privacy_filter incorrectly dropped {sample!r} (dropped count is not 0)")
+
+    def test_finance_keywords_profile_only(self):
+        bots = {}
+        for bot_id, title, desc, routines in [
+            ("budgethelper", "Budget helper", "Tracks stocks, ETF and 401k balances", [{"name": "Check x", "schedule": "0 9 * * *"}]),
+            ("bankhelper", "Banking assistant", "Checks bank balances", [{"name": "Check x", "schedule": "0 9 * * *"}]),
+            ("taxhelper", "Accountant", "Does taxes and 401(k)", [{"name": "Check x", "schedule": "0 9 * * *"}])
+        ]:
+            bots[bot_id] = write_bot(self.tmp, bot_id,
+                                     profile={"name": bot_id, "title": title, "description": desc},
+                                     routines=routines)
+
+        # Add a plain bot without finance keywords
+        bots["plainbot"] = write_bot(self.tmp, "plainbot",
+                                      profile={"name": "plainbot", "title": "Coder", "description": "Writes code."},
+                                      routines=[{"name": "Check x", "schedule": "0 9 * * *"}])
+
+        pages, report = entity_pages.build_entity_pages(bots, {})
+
+        # Check that finance bots have profile-only pages
+        for bot_id in ["budgethelper", "bankhelper", "taxhelper"]:
+            page_key = f"bots/{bot_id}.md"
+            self.assertIn(page_key, pages)
+            body = pages[page_key].decode("utf-8")
+            fm, _ = parse_fm(body)
+            self.assertIn("_Profile-level facts only._", body)
+            self.assertNotIn("routines", fm)
+            for key in pages.keys():
+                self.assertFalse(key.startswith(f"routines/{bot_id}-"))
+
+        # Check that plain bot has routine page
+        page_key = "bots/plainbot.md"
+        self.assertIn(page_key, pages)
+        body = pages[page_key].decode("utf-8")
+        fm, _ = parse_fm(body)
+        self.assertNotIn("_Profile-level facts only._", body)
+        self.assertIn("routines", fm)
+        self.assertTrue(any(key.startswith("routines/plainbot-") for key in pages.keys()))
+
+    def test_dangling_links_routines_collision(self):
+        routines_bot_dir = write_bot(self.tmp, "routines",
+                                     profile={"name": "R", "title": "Coder"},
+                                     routines=[{"name": "x", "schedule": "0 1 * * *"}])
+        alice_bot_dir = write_bot(self.tmp, "alice",
+                                   profile={"name": "A", "title": "Coder"},
+                                   routines=[{"name": "y", "schedule": "0 1 * * *"}])
+
+        bots = {"routines": routines_bot_dir, "alice": alice_bot_dir}
+        pages, report = entity_pages.build_entity_pages(bots, {})
+
+        # No page should start with 'routines/'
+        for key in pages.keys():
+            self.assertFalse(key.startswith("routines/"))
+
+        # Check that routines are not referenced in bot pages
+        alice_body = pages["bots/alice.md"].decode("utf-8")
+        self.assertNotIn("routines/alice-y", alice_body)
+
+        routines_body = pages["bots/routines.md"].decode("utf-8")
+        self.assertNotIn("routines/routines-x", routines_body)
+
+    def test_routine_pages_have_no_bot_field(self):
+        bot_dir = write_bot(self.tmp, "testbot",
+                            profile={"name": "testbot", "title": "Test Bot"},
+                            routines=[{"name": "routine1", "schedule": "0 1 * * *"}])
+
+        bots = {"testbot": bot_dir}
+        pages, report = entity_pages.build_entity_pages(bots, {})
+
+        # Check that routine page exists and has no 'bot' field
+        routine_page_key = "routines/testbot-routine1.md"
+        self.assertIn(routine_page_key, pages)
+        body = pages[routine_page_key].decode("utf-8")
+        fm, _ = parse_fm(body)
+        self.assertNotIn("bot", fm)
+        self.assertIn("schedule", fm)
 
     # ==================================================================
     # 8. Determinism
