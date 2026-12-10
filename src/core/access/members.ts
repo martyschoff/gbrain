@@ -14,10 +14,17 @@
  * GST-1158: a member may carry one operator-declared email (case-folded,
  * unique per brain), only so the operator can find the member when linking a
  * trusted system's id (`memberByEmail`). It never creates a member or a link.
+ *
+ * Audience members (GBRA-108 design 2): a member's kind is `person` (the default) or `audience` (a group chat, a
+ * shared assistant). An owner read treats an audience member's own member page, its older versions, its derived pages
+ * and its facts as if its readers named the owner (search/private-visibility.ts). Only the trusted local operator
+ * sets it (`gbrain access member kind`, `member add --kind`); a remote caller is refused.
  */
 import type { BrainEngine } from '../engine.ts';
-import type { SqlQuery } from '../sql-query.ts';
+import { sqlQueryForEngine, type SqlQuery } from '../sql-query.ts';
+import { forgetWakePrincipal } from '../wakeshift/forget.ts';
 import { opError, type OperationError } from '../ops/contract.ts';
+import { hostOnlyError } from '../ops/op-fix.ts';
 import type { Action } from '../agent-output.ts';
 import { ACCESS_ID_RE, identityFor, normalizePrincipal } from './principals.ts';
 import { ACTOR_DEFERRED_OPS, DEFAULT_ATTEST_OPS } from './actor-model.ts';
@@ -28,9 +35,16 @@ export interface MemberRecord {
   display_name: string | null;
   email: string | null;
   status: 'enabled' | 'disabled' | 'removed';
+  /** GBRA-108 design 2: person (the default) or audience (a group chat, a shared assistant; the owner reads its member page). */
+  kind: MemberKind;
+  /** GBRA-108 design 1: reads only pages that name it (access/labelled-only.ts); false by default. */
+  labelled_only: boolean;
   groups: string[];
   created_at: string | null;
 }
+
+export type MemberKind = 'person' | 'audience';
+export const MEMBER_KINDS: readonly MemberKind[] = ['person', 'audience'];
 
 export interface CredentialRef { kind: 'token' | 'client'; id: string; name: string }
 
@@ -95,12 +109,14 @@ function toRecord(row: Record<string, unknown>): MemberRecord {
     display_name: (row.display_name as string | null) ?? null,
     email: (row.email as string | null) ?? null,
     status: row.tombstoned_at != null ? 'removed' : row.disabled_at != null ? 'disabled' : 'enabled',
+    kind: row.kind === 'audience' ? 'audience' : 'person',
+    labelled_only: row.labelled_only === true,
     groups: Array.isArray(row.groups) ? (row.groups as string[]) : [],
     created_at: iso(row.created_at),
   };
 }
 
-const MEMBER_SELECT = `SELECT m.id, m.display_name, m.email, m.disabled_at, m.tombstoned_at, m.created_at,
+const MEMBER_SELECT = `SELECT m.id, m.display_name, m.email, m.kind, m.labelled_only, m.disabled_at, m.tombstoned_at, m.created_at,
   COALESCE(array_agg(g.group_id ORDER BY g.group_id) FILTER (WHERE g.group_id IS NOT NULL), '{}') AS groups
   FROM access_members m LEFT JOIN access_group_members g ON g.member_id = m.id`;
 
@@ -190,8 +206,11 @@ export async function legacyTokenByName(engine: BrainEngine, name: string): Prom
 
 export interface AddMemberResult { member: MemberRecord; groups_created: string[]; bound: CredentialRef | null }
 
-export async function addMember(engine: BrainEngine, rawId: unknown, opts: { name?: string; email?: unknown; groups?: readonly string[]; bindToken?: string } = {}): Promise<AddMemberResult> {
+/** beforeWrite runs once every input check has passed and before anything is written; a throw from it changes nothing. */
+export async function addMember(engine: BrainEngine, rawId: unknown, opts: { name?: string; email?: unknown; groups?: readonly string[]; bindToken?: string; kind?: unknown; remote?: boolean; beforeWrite?: () => Promise<void> } = {}): Promise<AddMemberResult> {
   const id = assertAccessId(rawId);
+  const kind = opts.kind === undefined ? 'person' : assertMemberKind(opts.kind);
+  if (kind !== 'person') assertLocalKindChange(opts, id, kind);
   const groups = (opts.groups ?? []).map(g => assertAccessId(g, 'group'));
   const email = opts.email === undefined ? null : assertMemberEmail(opts.email);
   const existing = await getMember(engine, id);
@@ -206,9 +225,10 @@ export async function addMember(engine: BrainEngine, rawId: unknown, opts: { nam
   }
   if (email !== null) await assertEmailFree(engine, email, id);
   const bindTarget = opts.bindToken ? await legacyTokenByName(engine, opts.bindToken) : null;
+  await opts.beforeWrite?.();
   let created: string[] = [];
   await engine.transaction(async tx => {
-    await tx.executeRaw('INSERT INTO access_members (id, display_name, email) VALUES ($1, $2, $3)', [id, opts.name ?? null, email]);
+    await tx.executeRaw('INSERT INTO access_members (id, display_name, email, kind) VALUES ($1, $2, $3, $4)', [id, opts.name ?? null, email, kind]);
     created = await ensureGroups(tx, groups);
     for (const g of groups) await tx.executeRaw('INSERT INTO access_group_members (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [g, id]);
     if (bindTarget) await tx.executeRaw('UPDATE access_tokens SET member_id = $2 WHERE id::text = $1', [bindTarget.id, id]);
@@ -236,6 +256,48 @@ export async function setMemberEmail(engine: BrainEngine, rawId: unknown, rawEma
   const updated = await engine.executeRaw<{ id: string }>('UPDATE access_members SET email = $2, updated_at = now() WHERE id = $1 AND tombstoned_at IS NULL RETURNING id', [member.id, email]).catch(error => refuseEmailRace(engine, error, email, member.id));
   if (!updated.length) throw retired(member.id, 'Add a new member id instead.', 'A removed member stays removed; its email was cleared when it was removed.');
   return { member: (await getMember(engine, member.id))!, changed: true };
+}
+
+/** A member kind (person or audience), validated; throws access_member_invalid otherwise. */
+export function assertMemberKind(raw: unknown): MemberKind {
+  if (raw === 'person' || raw === 'audience') return raw;
+  throw memberInvalid(`"${String(raw ?? '')}" is not a member kind.`, 'ill_formed', 'Use person or audience.',
+    'An audience member (a group chat, a shared assistant) is read by the owner as its own; every other member is a person.');
+}
+
+/** Refuses a kind change from anything but the trusted local operator (remote strictly false), before anything is written. */
+function assertLocalKindChange(ctx: { remote?: boolean }, id: string, kind: MemberKind): void {
+  if (ctx.remote === false) return;
+  throw hostOnlyError({ remote: true, transport: 'http' }, 'permission_denied',
+    'Only the brain operator on the brain host marks a member as an audience or a person, so nothing was changed.',
+    ['gbrain', 'access', 'member', 'kind', id, kind],
+    'An audience member\'s own member page, derived pages and facts are read by the brain owner. Whether the owner reads them is the brain operator\'s decision, never an agent\'s.');
+}
+
+/**
+ * GBRA-108 design 2: marks a member as an audience (a group chat, a shared assistant) or a person. Only the trusted
+ * local operator may (setOwnerReadsRestricted's rule): a remote caller is refused before anything is written.
+ */
+export async function setMemberKind(engine: BrainEngine, rawId: unknown, rawKind: unknown, ctx: { remote?: boolean }): Promise<{ member: MemberRecord; changed: boolean }> {
+  const id = assertAccessId(rawId);
+  const kind = assertMemberKind(rawKind);
+  assertLocalKindChange(ctx, id, kind);
+  const member = await existingMember(engine, id, 'changed');
+  if (member.status === 'removed') throw retired(member.id, 'Add a new member id instead.', 'A removed member stays removed.');
+  if (member.kind === kind) return { member, changed: false };
+  await engine.executeRaw('UPDATE access_members SET kind = $2, updated_at = now() WHERE id = $1 AND tombstoned_at IS NULL', [member.id, kind]);
+  return { member: (await getMember(engine, member.id))!, changed: true };
+}
+
+/** GBRA-108 design 2: the enabled audience members, sorted; empty when none or unreadable (nothing widens). */
+export async function audienceMemberIds(engine: Pick<BrainEngine, 'executeRaw'>): Promise<string[]> {
+  try {
+    const rows = await engine.executeRaw<{ id: string }>(
+      "SELECT id FROM access_members WHERE kind = 'audience' AND disabled_at IS NULL AND tombstoned_at IS NULL ORDER BY id");
+    return rows.map(r => r.id).filter(id => ACCESS_ID_RE.test(id));
+  } catch {
+    return [];
+  }
 }
 
 /** Credentials whose stored binding names `id` (active tokens, clients not deleted). */
@@ -266,11 +328,15 @@ export async function previewRemoveMember(engine: BrainEngine, rawId: unknown): 
 
 export async function removeMember(engine: BrainEngine, rawId: unknown): Promise<MemberRemovalPreview> {
   const preview = await previewRemoveMember(engine, rawId);
-  if (preview.member.status === 'removed') return preview;
+  if (preview.member.status === 'removed') {
+    await forgetWakePrincipal(sqlQueryForEngine(engine), { member: preview.member.id });
+    return preview;
+  }
   await engine.transaction(async tx => {
     await tx.executeRaw('UPDATE access_members SET tombstoned_at = now(), disabled_at = COALESCE(disabled_at, now()), email = NULL, updated_at = now() WHERE id = $1', [preview.member.id]);
     await tx.executeRaw('DELETE FROM access_group_members WHERE member_id = $1', [preview.member.id]);
   });
+  await forgetWakePrincipal(sqlQueryForEngine(engine), { member: preview.member.id });
   return { ...preview, member: (await getMember(engine, preview.member.id))! };
 }
 
@@ -352,8 +418,9 @@ export function parseMemberFlag(raw: string): string | null {
 
 /** GST-359 C1: attestActor names the system whose actor header this credential may send (null clears it, attestOps and attestRead). */
 /** GST-1113: attestSources lists the scope sources an attested memory_write may name (null clears it; access/attest-sources.ts). */
-export interface BindingPatch { member?: string | null; mayActFor?: string[] | null; attestActor?: string | null; attestOps?: string[] | null; attestSources?: string[] | null; attestRead?: 'person' | 'scope' | null }
-export interface BindingResult { member: string | null; may_act_for: string[] | null; attest_actor?: string; attest_ops?: string[] | null; attest_sources?: string[] | null; attest_read?: 'person' | 'scope' | null; changed: boolean }
+/** GST-363: readsUnscoped true sets reads_unscoped (kept when already set), false clears it; undefined leaves it. */
+export interface BindingPatch { member?: string | null; mayActFor?: string[] | null; attestActor?: string | null; attestOps?: string[] | null; attestSources?: string[] | null; attestRead?: 'person' | 'scope' | null; readsUnscoped?: boolean }
+export interface BindingResult { member: string | null; may_act_for: string[] | null; attest_actor?: string; attest_ops?: string[] | null; attest_sources?: string[] | null; attest_read?: 'person' | 'scope' | null; reads_unscoped?: boolean; changed: boolean }
 
 function attestRefused(message: string, suggestion: string): OperationError {
   return opError('invalid_params', message, suggestion, { why: 'Only a credential bound to no member that authenticates as itself (a client-credentials client with a secret, or a legacy token) may name the people a trusted system serves.' });
@@ -371,8 +438,9 @@ export async function bindCredential(engine: BrainEngine, target: { kind: 'token
   // GST-1113: lock the credential row first and read it under the lock (grant rescopes lock it first too), so a
   // concurrent rescope commits before or after this change, never between its checks and its write.
   return engine.transaction(async tx => {
-    const [before] = await tx.executeRaw<{ member_id: string | null; may_act_for: string[] | null; attest_actor: string | null; attest_ops: string[] | null; attest_sources: string[] | null; attest_read: 'person' | 'scope' | null; grant_types?: string[] | null; confidential?: boolean }>(
-      `SELECT member_id, may_act_for, attest_actor, attest_ops, attest_sources, attest_read${target.kind === 'client' ? ', grant_types, client_secret_hash IS NOT NULL AS confidential' : ''} FROM ${table} WHERE ${key} = $1 FOR UPDATE`, [target.id]);
+    const unscopedPatch = patch.readsUnscoped !== undefined;
+    const [before] = await tx.executeRaw<{ member_id: string | null; may_act_for: string[] | null; attest_actor: string | null; attest_ops: string[] | null; attest_sources: string[] | null; attest_read: 'person' | 'scope' | null; grant_types?: string[] | null; confidential?: boolean; reads_unscoped?: unknown }>(
+      `SELECT member_id, may_act_for, attest_actor, attest_ops, attest_sources, attest_read${target.kind === 'client' ? ', grant_types, client_secret_hash IS NOT NULL AS confidential' : ''}${unscopedPatch ? ', reads_unscoped' : ''} FROM ${table} WHERE ${key} = $1 FOR UPDATE`, [target.id]);
     if (!before) {
       throw opError('invalid_params', `No ${target.kind === 'token' ? 'token' : 'OAuth client'} "${target.id}" exists.`,
         target.kind === 'token' ? 'List tokens with gbrain auth list.' : 'List clients with gbrain auth clients --json.');
@@ -413,7 +481,14 @@ export async function bindCredential(engine: BrainEngine, target: { kind: 'token
           [target.id, member, mayActFor, attestActor, attestOps, attestSources, attestRead ?? null]);
       }
     }
-    return { member, may_act_for: mayActFor ?? null, ...(attestActor ? { attest_actor: attestActor, attest_ops: attestOps ?? null, attest_sources: attestSources ?? null, attest_read: attestRead ?? null } : {}), changed };
+    // GST-363: the opt-out records when it was granted; restating it keeps that time.
+    const readsUnscoped = unscopedPatch ? patch.readsUnscoped! : undefined;
+    if (unscopedPatch && readsUnscoped !== (before.reads_unscoped != null)) {
+      changed = true;
+      if (!opts.dryRun) await tx.executeRaw(`UPDATE ${table} SET reads_unscoped = CASE WHEN $2::boolean THEN now() ELSE NULL END WHERE ${key} = $1`, [target.id, readsUnscoped]);
+    }
+    return { member, may_act_for: mayActFor ?? null, ...(attestActor ? { attest_actor: attestActor, attest_ops: attestOps ?? null, attest_sources: attestSources ?? null, attest_read: attestRead ?? null } : {}),
+      ...(readsUnscoped !== undefined ? { reads_unscoped: readsUnscoped } : {}), changed };
   });
 }
 

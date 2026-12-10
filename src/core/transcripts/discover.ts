@@ -21,8 +21,9 @@ import { join } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import type { TranscriptFormat } from './types.ts';
 import { harnessRoots, type HarnessRoot } from './detect.ts';
-import { isOpenclawCheckpointFile } from './openclaw.ts';
+import { isOpenclawArchivedFile, isOpenclawCheckpointFile, isOpenclawSkippedArtifact } from './openclaw.ts';
 import { isGrokChatHistoryFile } from './grok.ts';
+import { isGeminiCliSessionFile } from './gemini-cli.ts';
 import { isClaudeCodeSubagentFile, isClaudeCodeWorkflowArtifactFile } from './claude-code.ts';
 import { isClaudeCliSelfTranscriptPath } from '../ai/providers/claude-cli-scratch.ts';
 
@@ -44,6 +45,12 @@ export interface DiscoverOpts {
    * escape hatch for deliberately auditing the provider's own calls.
    */
   includeSelf?: boolean;
+  /**
+   * GST-2768: also list OpenClaw's retained session files (`.jsonl.reset.*`, `.jsonl.deleted.*.zst`, `.jsonl.bak.*`).
+   * They share a session id with the live file, so only the conversation archive, which merges every file of one
+   * session, asks for them; ingest keeps one file per session.
+   */
+  includeArchived?: boolean;
 }
 
 /** Recursively list regular files under root (lstat: symlinks are skipped). */
@@ -71,7 +78,7 @@ function walk(dir: string, out: string[], depth = 0): void {
 
 export function discoverTranscriptFiles(roots?: HarnessRoot[], opts: DiscoverOpts = {}): DiscoveredFile[] {
   const out: DiscoveredFile[] = [];
-  for (const { format, root, extension } of harnessRoots(roots)) {
+  for (const { format, root, extension, extensions } of harnessRoots(roots)) {
     if (format === 'hermes') {
       const store = join(root, 'state.db');
       try {
@@ -82,17 +89,28 @@ export function discoverTranscriptFiles(roots?: HarnessRoot[], opts: DiscoverOpt
       }
       continue;
     }
+    if (format === 'gemini-cli') {
+      try {
+        const rootStat = lstatSync(root);
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+    }
+    const exts = extensions && extensions.length > 0 ? extensions : [extension];
     const files: string[] = [];
     walk(root, files);
     for (const p of files) {
-      if (!p.endsWith(extension)) continue;
-      if (isOpenclawCheckpointFile(p)) continue;
+      if (!exts.some((ext) => p.endsWith(ext)) && !(opts.includeArchived && format === 'openclaw' && isOpenclawArchivedFile(p))) continue;
+      if (isOpenclawCheckpointFile(p) || (format === 'openclaw' && isOpenclawSkippedArtifact(p))) continue;
       // Grok: only chat_history.jsonl is a session; updates/events/rewind
       // JSONL next to it would otherwise inflate found-counts and freeze
       // the watermark as host-format drift. SCOPED to the grok root — a
       // bare-UUID directory segment in another harness's tree must never
       // hide that harness's legitimate sessions.
       if (format === 'grok' && !isGrokChatHistoryFile(p)) continue;
+      // Gemini CLI: only chats/*.{jsonl,json} and depth-1 subagent chats under tmp/<project>/chats/.
+      if (format === 'gemini-cli' && !isGeminiCliSessionFile(p, root)) continue;
       // #4796: Claude Code subagent logs (<session>/subagents/agent-*.jsonl)
       // are all-isSidechain — they parse to zero turns and carry the PARENT
       // session id, so they can never import. Left in, each one is a
@@ -147,8 +165,8 @@ export async function indexImportedSessions(
     const fm = (typeof row.frontmatter === 'string' ? JSON.parse(row.frontmatter) : row.frontmatter) as
       | Record<string, unknown>
       | null;
-    const ti = fm?.transcript_import as { harness?: string; session_id?: string } | undefined;
-    if (!ti || typeof ti.harness !== 'string' || typeof ti.session_id !== 'string') continue;
+    const ti = fm?.transcript_import as { harness?: string; session_id?: string; format?: string } | undefined;
+    if (!ti || typeof ti.harness !== 'string' || typeof ti.session_id !== 'string' || ti.format !== undefined) continue;
     let set = byHarness.get(ti.harness);
     if (!set) {
       set = new Set();
@@ -240,17 +258,22 @@ export function resolveTranscriptPageSlugs(
  * basename is always `chat_history.jsonl` and the session id is the parent
  * directory UUID (or summary.json `info.id`, which matches that UUID).
  */
-function pathMatchesImportedSession(path: string, sessionIds: Set<string>): boolean {
+function pathMatchesImportedSession(path: string, sessionIds: Set<string>, format: TranscriptFormat): boolean {
   const segs = path.split(/[/\\]/);
   const base = segs[segs.length - 1] ?? '';
   // Fast path: for claude-code/openclaw the basename stem IS the session id
   // — a Set hit avoids the O(ids) substring scan.
-  const stem = base.replace(/\.jsonl$/, '');
+  const stem = base.replace(/\.jsonl?$/, '');
   if (sessionIds.has(stem)) return true;
-  const parent = segs[segs.length - 2] ?? '';
-  if (sessionIds.has(parent)) return true;
+  if (format === 'grok') {
+    const parent = segs[segs.length - 2] ?? '';
+    if (sessionIds.has(parent)) return true;
+  }
+  const geminiShort = format === 'gemini-cli' ? /^session-.+-([0-9a-f]{8})$/i.exec(stem)?.[1]?.toLowerCase() : undefined;
   for (const id of sessionIds) {
-    if (id && base.includes(id)) return true;
+    if (!id) continue;
+    if (base.includes(id)) return true;
+    if (geminiShort && id.toLowerCase().startsWith(geminiShort)) return true;
   }
   return false;
 }
@@ -279,7 +302,7 @@ export function buildStatusRows(
     const sessionIds = imported.byHarness.get(format) ?? new Set<string>();
     let gapFiles: number | null = null;
     if (format !== 'hermes') {
-      gapFiles = files.filter((f) => !pathMatchesImportedSession(f.path, sessionIds)).length;
+      gapFiles = files.filter((f) => !pathMatchesImportedSession(f.path, sessionIds, format)).length;
     }
     return { format, found: files.length, importedSessions: sessionIds.size, gapFiles };
   });

@@ -42,6 +42,32 @@ Client-specific details: [ChatGPT](CHATGPT.md), [Claude Code](CLAUDE_CODE.md),
 [opencode](OPENCODE.md), [Perplexity](PERPLEXITY.md),
 [OpenClaw](OPENCLAW.md), and the [adapter reference](../guides/harness-adapters.md).
 
+## One-click client links
+
+Claude and Cursor can each add GBrain from one link. The link opens the
+client's own "add server" form with the MCP URL already filled in. You check
+it, confirm, and sign in there as usual. The link holds no password or token.
+
+**Hosted GBrain** (MCP URL `https://gbrain.io/mcp`):
+
+- Claude (claude.ai and Claude Desktop), open in a browser:
+  `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=GBrain&connectorUrl=https%3A%2F%2Fgbrain.io%2Fmcp`
+- Cursor, open in a browser or click where links work:
+  `cursor://anysphere.cursor-deeplink/mcp/install?name=gbrain&config=eyJ1cmwiOiJodHRwczovL2dicmFpbi5pby9tY3AifQ%3D%3D`
+
+**Your own brain:** `gbrain mcp expose` prints these links for your URL in
+its `Next` block, `gbrain mcp expose --status` repeats them, and `--json`
+returns them as `install_links`. The Cursor link is always printed, because
+Cursor connects from your own computer (on a tailnet-only brain, that computer
+must be on your tailnet). The Claude link is printed only with `--funnel`,
+because claude.ai connects from Anthropic's servers, which can't reach a
+tailnet-only address.
+
+If the form opens empty, add the server by hand: [Claude
+Desktop](CLAUDE_DESKTOP.md#2-add-the-integration). Today Claude's form loses
+the filled-in values after a sign-in redirect and on iPhone Safari. ChatGPT
+and Perplexity have no such link, so follow their pages.
+
 ## A tool call returned an error
 
 Every gbrain tool error is one content block holding a JSON envelope. Read
@@ -176,7 +202,7 @@ graph signals, the full `delivered` object):
 {"query": "acme-example renewal terms", "fields": "full"}
 ```
 
-`_meta.retrieval.rows` reports `"lean"` or `"full"` for every remote call.
+`_meta.retrieval.rows` reports `"lean"` or `"full"` when `include_meta: true` is set (or for local CLI / thin clients).
 
 | Client | Rows by default | How to get full rows |
 | --- | --- | --- |
@@ -192,6 +218,12 @@ claim and never grants access.
 
 Say to your agent: *"Search my brain for the acme-example renewal terms and
 show me every ranking field for the top result."*
+
+### Inline payload budget for `recall`
+
+Remote MCP `recall` responses whose JSON body exceeds 23,000 UTF-8 bytes are automatically compacted to stay inline inside agent tool-result caps (such as Claude Code's inline threshold) instead of spilling large 50-result payloads to disk. Top-ranked hits keep richer excerpts (top 5 up to 1,200 characters, lower ranks up to 500 characters) with quote fences, redaction markers, and UTF-16 surrogate pairs preserved, and both `facts` and `results` share the byte budget so neither arm starves the other.
+
+When trimmed or compacted, the response adds `truncated: true`, `total_available`, and `inline_budget` (with kept/dropped counts and a `continuation` guide naming `get_page("slug", source_id=...)` where callable, plus `around_chunk_id` on `full`). When rows are dropped, feedback handles (`answer_id`/`feedback`) are suppressed so ratings never update unseen pages, and `delivered`/`delivery` diagnostics are reconciled to the returned rows. Compacted replies reserve per-row `room_access` headroom before room marking so room counts, notices, and audit entries match the emitted rows without shortening room-scoped reads. Responses already within 23,000 bytes pass through untouched. Pass an explicit `budget_tokens` (or `limit`, `max_chars`, or `return_unit` where exposed) — or set `gbrain config set mcp.result_rows full` — to bypass inline compaction; local CLI and thin CLI (`X-Gbrain-Client`) calls are never compacted.
 
 ### Fact rows in `query`
 
@@ -209,7 +241,8 @@ pass it to `get_page`.
 ```
 
 `search.query_facts_arm=false` turns these rows off. A `query` that passes
-`token_budget` instead gets the facts block (on by default): dated fact rows,
+`token_budget` instead gets the facts block (on by default): dated fact rows
+(copies of one claim take one row, followed by `(stated N times, last DATE)`),
 oldest first, ahead of the pages, within 22% of the budget and at most 40 rows
 and at most `limit` rows, in place of the facts arm. Block rows carry the top
 page's `score`: they are placed first, not ranked above the pages, so read
@@ -219,12 +252,9 @@ rows only fill free slots, so `limit` caps the whole result.
 
 ## Recent facts in `_meta.brain_hot_memory`
 
-Most successful tool calls carry `_meta.brain_hot_memory`: up to 10 recent
-facts from the connection's own source. For a token, that is its write source,
-the first id of its source grant. For a member token whose first source is the
-member's private source, the block holds that member's own facts. A harness
-that answers a channel or other shared session should send
-`_meta.hot_memory: "off"` with each call, on the request beside `arguments`
-or inside the arguments, so those facts can't ride into a reply other people
-read. Without it, the block is unchanged. When it appears and which facts it
-holds: [MCP_META_CHANNELS.md](../protocol/MCP_META_CHANNELS.md#brain_hot_memory-when-it-appears-and-how-to-turn-it-off).
+Remote MCP calls omit `_meta.brain_hot_memory` by default, even when a tool
+call passes `include_meta: true`. Pass request-level `_meta.include_meta: true`
+or `_meta.hot_memory: "on"` to attach up to 10
+recent facts from the connection's write source. Shared-channel harnesses can
+pin `_meta.hot_memory: "off"` (which overrides `include_meta: true`). Details:
+[MCP_META_CHANNELS.md](../protocol/MCP_META_CHANNELS.md#brain_hot_memory).

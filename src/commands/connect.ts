@@ -37,7 +37,7 @@ import { harnessAdapter } from '../core/harness/registry.ts';
  *   - generic: prints the connector fields for any other MCP client.
  */
 
-import { execFileSync } from '../core/spawn.ts';
+import { execFileSync, isClaudeBinary } from '../core/spawn.ts';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ConnectProbeResult } from '../core/connect-probe.ts';
@@ -137,8 +137,8 @@ export const LEARN_INSTRUCTION =
   'full-control writes. Always search the brain before answering or writing.';
 
 const SECRET_NOTE =
-  'Note: that bearer token is a long-lived, full-access secret — keep it private and ' +
-  'prefer a scoped/short-lived token if your host supports one.';
+  'Note: that bearer token is a long-lived secret that carries whatever its grant allows (whoami shows its scopes) — ' +
+  'keep it private and prefer a scoped/short-lived token if your host supports one.';
 
 // OAUTH_SECRET_NOTE moved to src/core/mcp-registration.ts (imported +
 // re-exported above; text unchanged).
@@ -164,7 +164,8 @@ Prints a copy-paste setup block for your agent, or wires it up directly with
 https:// URL.
 
 Auth:
-  Bearer token (default)         simple, long-lived, full-access — best local/personal
+  Bearer token (default)         simple, long-lived; carries its grant's scopes — best local/personal
+                                 (a member key from setup's member-keys/ folder works here)
   --oauth                        OAuth 2.1 client credentials (perplexity/generic):
                                  least-privilege scopes + short-lived tokens — best for
                                  anything exposed to a third-party cloud
@@ -463,7 +464,8 @@ async function defaultPromptYesNo(question: string): Promise<boolean> {
 
 function defaultRunBinary(binary: string, argv: string[]): { code: number; stdout: string; stderr: string } {
   try {
-    const stdout = execFileSync(binary, argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const env = isClaudeBinary(binary) ? { ...process.env, GBRAIN_HOOKS: '0' } : undefined;
+    const stdout = execFileSync(binary, argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...(env ? { env } : {}) });
     return { code: 0, stdout: stdout ?? '', stderr: '' };
   } catch (e) {
     const err = e as { status?: number; stdout?: string | Buffer; stderr?: string | Buffer; message?: string };
@@ -499,7 +501,8 @@ const defaultDeps: ConnectDeps = {
   promptYesNo: defaultPromptYesNo,
   hasBinary: (binary) => {
     try {
-      execFileSync(binary, ['--version'], { stdio: 'ignore' });
+      const env = isClaudeBinary(binary) ? { ...process.env, GBRAIN_HOOKS: '0' } : undefined;
+      execFileSync(binary, ['--version'], { stdio: 'ignore', ...(env ? { env } : {}) });
       return true;
     } catch {
       return false;

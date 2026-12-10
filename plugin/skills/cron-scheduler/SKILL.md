@@ -86,8 +86,8 @@ a crontab edit. Concurrency budget: `parallel × workers × 2 ≈ 32`
 connections during the wave (each per-file worker opens its own
 2-connection pool). Stay under your Postgres `max_connections` setting.
 
-**Avoid (legacy)**: separate `gbrain sync --source default` and
-`gbrain sync --source zion-brain` entries staggered by 5 minutes. They
+**Avoid (legacy)**: separate `gbrain sync --source source-a` and
+`gbrain sync --source source-b` entries staggered by 5 minutes. They
 require manual deconfliction every time a new source is added, and a
 slow source can race a fast source on the legacy global `gbrain-sync`
 lock (v0.40.3.0+ uses per-source `gbrain-sync:<sourceId>` locks but the
@@ -108,14 +108,15 @@ On a managed brain, install this line instead, on the host that owns the
 sources:
 
 ```cron
-*/15 * * * * gbrain-run sources refresh <id> >> /tmp/gbrain-cron.log 2>&1; gbrain-run sync --all --no-pull --hard-deadline 13m >> /tmp/gbrain-cron.log 2>&1
+*/15 * * * * gbrain-run sources git-reconcile >> /tmp/gbrain-cron.log 2>&1; gbrain-run sync --all --no-pull --hard-deadline 13m >> /tmp/gbrain-cron.log 2>&1
 ```
 
-- `gbrain sources refresh <id>` is the only way a managed checkout takes
-  upstream commits (a fetch and `git merge --ff-only`, then a managed sync of
-  the sources on that checkout). Add one refresh per checkout that tracks a
-  remote, with its real source id; drop it for checkouts with no remote. The
-  `;` is deliberate: the sync still runs when a refresh refuses.
+- `gbrain sources git-reconcile` brings every checkout on the host level with
+  its upstream; a managed checkout goes through `gbrain sources refresh` (a
+  fetch and `git merge --ff-only`, then a managed sync of its sources), the
+  only way it takes upstream commits. A level checkout costs one fetch, and
+  autopilot already runs it each tick. The `;` is deliberate: the sync still
+  runs when a reconcile refuses.
 - `refresh_diverged`: the checkout has commits its upstream lacks, so
   something commits outside gbrain (usually a script that writes files and
   runs `git commit` in the checkout). Fix that writer so it commits with

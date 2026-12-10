@@ -139,10 +139,12 @@ gbrain auth register-client neuromancer-dept \
 
 The `register-client` command prints a `client_id` and `client_secret`.
 Note both. **Scope must include `admin`** for `run_doctor` (used by
-`gbrain remote doctor`) and generic background jobs. `submit_job` accepts
-only `sync`, `import`, `lint`, and `lint-fix` with the authenticated source's
-registered root, so the host refuses the `autopilot-cycle` job that
-`gbrain remote ping` submits; run maintenance on the brain host. See the
+`gbrain remote doctor`) and generic background jobs (`gbrain jobs submit|cancel|retry`,
+`gbrain remote ping --sync`). `gbrain remote ping` itself is a read-only
+connectivity check (`whoami`, falling back to authenticated `tools/list`) that
+works on read-only grants and repo-less brains; `submit_job` accepts only
+`sync`, `import`, `lint`, and `lint-fix` with the authenticated source's
+registered root. See the
 [authorization upgrade guide](../guides/authorization-upgrade.md#generic-remote-background-jobs).
 
 **Step 2 — On the thin client (neuromancer):**
@@ -495,6 +497,12 @@ content receipt of every moved gbrain-owned content source (nested sources by re
 their own transaction and report them as `content_receipts`; a receipt an older release left
 behind is rebound by `gbrain repair content-receipt-root` ([repair guide](../guides/repair.md#content-receipt-root)).
 
+**Git durability follows the owner.** A cross-host accept records the previous owner's
+[`git_durability`](#git-durability) on the successor's binding: `disabled` as is, `enabled` only when
+the read-only push probe `git-durability --enable` runs passes on the accepted checkout; otherwise
+nothing is recorded and the accept result carries the `git_durability_not_enabled` warning, with the
+probe failure and the enable command, as `writer activate` does.
+
 <a id="transfer-manifest-scope"></a>**What the manifest covers.** In a Git checkout, the transfer, `sources
 set-path` (rebind), clone and reclone manifest covers the files Git tracks
 (`git ls-files --cached`), hashed from their bytes in the working tree; a
@@ -514,6 +522,16 @@ on the owner host instead of copying ignored files. Upgrading removes the
 per-file path and hash maps releases before v0.60.69 stored with prepared
 transfers and clone recovery records (migration v218); only digests and counts
 remain.
+
+If the successor is a different Git repository, keep each repository's
+[commit ledger](../guides/shared-checkout-git.md#commit-ledger) in its own
+Git common directory. The transfer manifest verifies tracked working-tree
+files, and two repositories can match that manifest while having different
+commit histories. Create any commits in the successor through
+`gbrain git commit-push` rather than copying the predecessor's ledger: a
+copied ledger gives `foreign_writers` the predecessor's covered-window start
+(`ledger_start`) when it checks the successor, so pre-existing local commits
+in the successor can read as foreign instead of uncovered.
 
 Live, young or foreign legacy locks block activation regardless of expiry. For
 exact dead same-host holders only, preview with
@@ -558,6 +576,19 @@ neither relaxes anything else:
   between prepare and accept refuses with detail `stale_record`, so prepare
   again from a fresh status. The flag without `--self-transfer` is a usage
   error.
+- <a id="lost-reservation"></a>*Same path and directory, reservation gone (#10260):* when
+  the reservation beside the root was deleted (a file-sync client or a cleanup
+  of the parent folder) and the stamp still names this owner, the recorded root
+  and the directory's exact device, inode and birth time, every verb refuses
+  `recovery_required` with detail `ownership_reservation_missing` and a `fix`.
+  Run the self-transfer **without** `--confirm-relocated-root`: prepare checks
+  the stamp against this brain and the worktree this host owns under the
+  worktree lock, accept re-creates the reservation with the stamp's token
+  (exclusive create, so a racing claimant wins and accept refuses). An active
+  source sync imported from Git whose repository (found from its folder, as sync
+  finds it) no longer holds its last imported commit refuses
+  `checkout_git_missing`, at prepare and again at accept, until the repository
+  is restored.
 - *Recorded path now a symlink to the moved checkout:* run
   `gbrain sources set-path <source> <recorded-or-real-path>` on the owner host.
   When the recorded path resolves to the target and the reservation under the
@@ -566,6 +597,34 @@ neither relaxes anything else:
   binding move to the real directory, the reservation is written under the new
   `sha256(root)` name, the old one is removed and the stamp names the new root.
   A token or worktree mismatch keeps the refusal and moves nothing.
+- <a id="moved-root"></a>*Moved to a new path, no symlink (#8625):* `gbrain sources
+  set-path <source> <new>`, `gbrain sources add <id> --path <new>` and
+  `gbrain sources writer claim <id> --path <new>`, dry runs included, refuse
+  `recovery_required` with detail `physical_root_moved` when the folder's stamp
+  names this brain, a worktree this host owns and a recorded root that no longer
+  exists, and the reservation under the recorded name carries the stamp's token.
+  That reservation sits beside the old root when the checkout itself moved, or
+  beside the new root when a parent folder was renamed and carried it along; the
+  refusal then names that parent. The refusal names the recorded path, the
+  worktree and its sources, and the exit (its `fix` is `ask_user`, since it
+  moves the user's folders):
+  - *The worktree still has sources:* `ln -s <new> <old>` (the moved folder or
+    parent), `gbrain sources set-path <source> <new>` (the symlinked relocation
+    above), `rm <old>`, then `set-path` for each further source of the worktree.
+  - *Its source was removed* (`remove` keeps the worktree and its history):
+    `mv <new> <old>`, then `gbrain sources add <id> --path <old>` (add `--force`
+    for a plain directory), which reattaches the worktree; move it again with the
+    steps above.
+  - *The folder is a copy* (another filesystem, a copy and delete: its device,
+    inode or birth time differs from the stamp) *and its source was removed:*
+    moving it back would not reattach the worktree, so restore the original from a
+    backup or switch the brain to classic mode with `gbrain sources writer
+    deactivate --dry-run`.
+
+  A lookalike (another brain's stamp, a token the reservation does not carry, a
+  recorded root that still exists, a worktree another host owns, no reservation)
+  keeps the generic refusal. A remote page write that reaches the automatic claim
+  of such a folder gets the detail only, with no path or worktree id.
 
 `gbrain sources writer deactivate --dry-run` lists a `physical_root` blocker
 exactly when its real run would refuse: the managed run takes the strict
@@ -583,6 +642,10 @@ home (see [where the coordination lock lives](#coordination-lock)): set
 `GBRAIN_COORDINATION_HOME` to a mounted directory outside the checkout so the lock
 survives recreation, because the default `~/.gbrain/persistence` usually sits on the
 container's ephemeral filesystem.
+A prebuilt brain copied into each container (its checkout and the reservation beside
+it) is a new directory at its recorded path, usually on a new filesystem device: its
+first write refuses with `physical_root_directory_changed`, and the relocated-root
+self-transfer that refusal names re-stamps it once per container.
 
 <a id="coordination-lock"></a>**Where the coordination lock lives.** Every
 canonical checkout has one native lock file that all of its writers share, and
@@ -848,9 +911,12 @@ guards against; bring remote commits in with `gbrain sources refresh <source>`.
 The durability block `sources harden` writes into `AGENTS.md`/`RESOLVER.md`
 before activation says the opposite (run the push helper after every write,
 pull before writing), so `writer git-durability <source> --enable` and
-`--pat-file` rewrite that block in place to the managed variant (#5808); the
-preview reports it as `agents`, the rewrite touches nothing outside the
-markers, and the file is left for you to commit.
+`--pat-file` write the managed variant (#5808); the preview reports it as
+`agents`. An existing block is rewritten in place and nothing outside its
+markers changes. With no block, the managed block is appended to the root
+instruction file (`RESOLVER.md` or `AGENTS.md`, whichever is found first), or
+`AGENTS.md` is created when neither exists (#7733). Either way the file is
+left for you to commit, so a clean-tree check fails until you do.
 
 ### Supported managed work and explicit repair
 

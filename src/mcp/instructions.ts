@@ -22,6 +22,7 @@ import type { ReadinessEntry } from '../core/readiness.ts';
 import { buildAmbientWritebackSection } from '../core/facts/writeback-instructions.ts';
 import type { AmbientWritebackOpts } from '../core/facts/writeback-instructions.ts';
 import { readEntityReferencesConfig } from '../core/entity-references-config.ts';
+import { wakeshiftPublished } from '../core/wakeshift/config.ts';
 
 /**
  * GST-359 C1: initialize's serverInfo.description on every transport, at most 120 characters: the brain-first rule
@@ -64,6 +65,8 @@ export type GoverningRule = typeof GOVERNING_RULES[number];
 export interface InstructionContent {
   references?: InstructionReferences;
   governingRule?: GoverningRule;
+  /** Reporting back through Wakeshift is published (`mcp.publish_wakeshift`); absent or false adds nothing. */
+  reportBack?: boolean;
 }
 
 /** Brain config behind InstructionContent. Fail-closed: a read error yields the defaults. */
@@ -74,6 +77,7 @@ export async function readInstructionContent(engine: { getConfig(key: string): P
   return {
     references: { namesRow: refs.namesRow, records: refs.recordTypes.length > 0 },
     governingRule: rule?.trim() === 'newest' ? 'newest' : 'in_effect',
+    ...(wakeshiftPublished() ? { reportBack: true } : {}),
   };
 }
 
@@ -115,7 +119,7 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
   // carries no `referenced_by`, so the clause names only the fields those rows carry on this brain.
   const refs = content?.references ?? DEFAULT_REFERENCES;
   const namesRow = refs.records ? `; a \`names\` row lists \`records\` by type${refs.namesRow ? ', and its `next` opens the card' : ''}` : refs.namesRow ? '; a `names` row\'s `next` opens the card' : '';
-  const brief = c('entity') ? `For a brief on an account, person or company, walk the \`entity\` card's \`referenced_by\`${c('get_backlinks') ? ' or `get_backlinks`' : ''} by type${namesRow}.` : null;
+  const brief = c('entity') ? `For a brief on an account/person/company, walk \`entity\` (include_meta) \`referenced_by\`${c('get_backlinks') ? ' or `get_backlinks`' : ''} by type${namesRow}.` : null;
   if (brief && !any('search', 'query')) out.push(brief);
   if (any('search', 'query')) {
     // Cat 40 (#5932): measured answer-completeness guidance. Cat 40 Hard round 4: separate parts stay separate,
@@ -132,6 +136,14 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
       out.push(`Answering from the brain: a search returns top excerpts, not every relevant page, so keep going until the evidence is complete. The record whose terms are in effect on the date asked about governs: a page's ${dates} is when it was written, not when its terms take effect, and a change not yet effective does not apply yet; drafts, proposals and agent-written notes do not override records. ${batch} ${names}`);
     }
   }
+  // GST-4628: after the governing rule so its recorded offsets stay inside the 2,048-char harness read limit.
+  if (c('find_conflicts') && c('entity_timeline')) {
+    out.push('Use `find_conflicts` where notes disagree about an entity, and `entity_timeline` for its dated history.');
+  } else if (c('find_conflicts')) {
+    out.push('Use `find_conflicts` where notes disagree about an entity.');
+  } else if (c('entity_timeline')) {
+    out.push('Use `entity_timeline` for an entity\'s dated history.');
+  }
   if (c('list_skills') && c('get_skill')) {
     out.push(`When the task calls for a procedure or workflow, discover available skills with list_skills using schema_version:2 when supported. Match descriptions and frontmatter triggers to the task, then read the matching skill in full with get_skill using its qualified_id, revision and schema_version:2.${c('get_skill_asset') ? ' Load approved dependencies from that exact revision with get_skill_asset.' : ''} If an older server explicitly rejects version 2, use its documented legacy discovery; an unavailable catalog is not empty.`);
   }
@@ -147,6 +159,8 @@ function contractClauses(c: CallablePredicate, writeback?: AmbientWritebackOpts 
   if (c('put_skill') && c('delete_skill')) {
     out.push('Shared-skill editing requires separate skill_editor authority. Read the current revision, then use put_skill or delete_skill with a fresh request_id and expected_revision; retry an accepted request only with the same ID and intent. Never use put_page or file uploads to bypass shared-skill publication. Publishing scripts or broader requirements needs separate owner approval; downloading a skill does not authorize executing scripts, installing packages, spending money, or acquiring new permissions.');
   }
+  // Wakeshift (D9): last, so it renumbers nothing and stays past the 2,048 characters capped harnesses read.
+  if (content?.reportBack && c('watch_job')) out.push('After you submit a long job (submit_job, submit_agent), offer to call `watch_job` with its id: gbrain then wakes this conversation when it finishes, so you need not poll.');
   return out;
 }
 

@@ -42,7 +42,7 @@ import {
 import { canonicalOAuthResource } from '../core/oauth-grants.ts';
 import type { McpSurface } from '../mcp/surface.ts';
 import { bindResolveIpcForServe } from '../mcp/resolve-ipc-binding.ts';
-import { createPersistenceIpcProvider, residentPersistenceConfig } from '../core/persistence/provider.ts';
+import { servePersistenceIpcProvider, residentPersistenceConfig } from '../core/persistence/provider.ts';
 import { resolveMcpStdioSourceScope } from '../mcp/server.ts';
 import { type GBrainConfig } from '../core/config.ts';
 import { loadServeConfigs } from '../mcp/serve-config.ts';
@@ -53,6 +53,7 @@ import { isUndefinedColumnError } from '../core/utils.ts';
 import { registerCleanup } from '../core/process-cleanup.ts';
 import { VERSION } from '../version.ts';
 import { NoticeLedger } from '../core/notice-ledger.ts';
+import { createSessionAdvisoryDedup, type SessionAdvisoryDedup } from '../core/persistence/page-advisories.ts';
 import { createReadinessCache, type ReadinessCache } from '../core/readiness.ts';
 import { withLocalScope } from '../core/engine-scope-store.ts';
 
@@ -410,6 +411,8 @@ interface ServeHttpOptions {
   printAdminToken?: boolean;
   /** A status-only serve's bound listener: recovery swaps its handler to this app instead of binding (serve-http-listen.ts). */
   adoptServer?: AdoptableServer;
+  /** Optional GBRAIN_HOME override for loopback /admin/api/usage/* sidecar reads (tests/isolated instances). */
+  usageGbrainHome?: string;
 }
 
 /**
@@ -470,6 +473,7 @@ export async function embeddingWidthStartupWarning(engine: BrainEngine): Promise
 export interface ServeHttpContext {
   engine: BrainEngine;
   noticeLedger?: NoticeLedger; // A6: notice dedupe/coaching budget keyed by principal + session (HTTP is stateless)
+  advisoryDedup?: SessionAdvisoryDedup;
   readinessCache?: ReadinessCache; // A7/F1/F2: probed readiness (60 s, single-flight) for initialize tails and gbrain://capabilities
   config: GBrainConfig | (Partial<GBrainConfig> & { engine: 'pglite' });
   sql: SqlQuery;
@@ -503,6 +507,7 @@ export interface ServeHttpContext {
   metricsCounters: MetricsCounters;
   sseClients: Set<express.Response>;
   broadcastEvent: (event: Record<string, unknown>) => void;
+  usageGbrainHome?: string;
 }
 
 /**
@@ -821,13 +826,14 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   const requireAdmin = createRequireAdmin(adminSessions);
   const { ingestRateLimiter, githubWebhookLimiter } = createWebhookLimiters();
   const ctx: ServeHttpContext = {
-    noticeLedger: new NoticeLedger(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase,
+    noticeLedger: new NoticeLedger(), advisoryDedup: createSessionAdvisoryDedup(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase,
     issuerUrl, mcpResourceUrl, resourceMetadataUrl, oauthProvider, resourceVerifier,
     bootstrapHash, adminSessions, adminCookie,
     magicLinkNonces: new Map<string, number>(),
     consumedNonces: new Set<string>(),
     requireAdmin, adminLimits, ccRateLimiter, ingestRateLimiter, githubWebhookLimiter,
     metricsCounters, sseClients, broadcastEvent,
+    usageGbrainHome: options.usageGbrainHome,
   };
 
   mountOAuth(app, ctx);
@@ -894,7 +900,7 @@ ${bootstrapFromEnv
     const ipcBinding = await bindResolveIpcForServe(
       engine,
       (await resolveMcpStdioSourceScope(engine)).sourceId,
-      await createPersistenceIpcProvider(engine, residentPersistenceConfig(config) ?? config),
+      await servePersistenceIpcProvider(engine, residentPersistenceConfig(config) ?? config),
     );
     if (ipcBinding.socketPath) {
       console.error(`  Resolve IPC: ${ipcBinding.socketPath}`);

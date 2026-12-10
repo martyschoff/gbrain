@@ -11,6 +11,9 @@
  *     caller's connection, which MUST hold the initSchema advisory lock (key
  *     42) so concurrent bootstraps can't race on a transaction pooler.
  *
+ * Before any DDL it refuses (`foreign_table`, owned-table-shapes.ts) when a table gbrain owns by name was
+ * created by another application, so the blob never adopts and alters it (#9190).
+ *
  * The blob forward-references state that older brains don't have yet (a
  * column-with-index or FK target that a migration adds later). One probe
  * round-trip finds every gap; fresh installs and modern brains no-op.
@@ -39,6 +42,7 @@
 import type { PGlite } from '@electric-sql/pglite';
 import type postgres from '#postgres';
 import { GRANT_COLUMNS_SQL } from '../grants/schema.ts';
+import { assertOwnedTableShapes } from '../owned-table-shapes.ts';
 
 type ProbeRow = Record<string, boolean>;
 
@@ -71,6 +75,15 @@ export interface ForwardReferenceBootstrapTarget {
   /** Runs one multi-statement DDL batch. */
   exec(sql: string): Promise<void>;
 }
+
+/** True when `public` holds no relations, user-defined functions, or user-defined types (extension objects excluded). */
+export const EMPTY_PUBLIC_SCHEMA_SQL = `SELECT
+  NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)
+  AND NOT EXISTS (SELECT FROM pg_proc p WHERE pronamespace='public'::regnamespace AND NOT EXISTS
+    (SELECT FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e'))
+  AND NOT EXISTS (SELECT FROM pg_type t WHERE typnamespace='public'::regnamespace
+    AND NOT EXISTS (SELECT FROM pg_type element WHERE element.typarray=t.oid) AND NOT EXISTS
+    (SELECT FROM pg_depend d WHERE d.classid='pg_type'::regclass AND d.objid=t.oid AND d.deptype='e')) AS empty`;
 
 /** PGLite: `db.query` for the probe, `db.exec` for DDL batches (master's calls). */
 export function pgliteBootstrapTarget(db: Pick<PGlite, 'query' | 'exec'>): ForwardReferenceBootstrapTarget {
@@ -169,6 +182,9 @@ const FORWARD_REFERENCE_PROBES: readonly Probe[] = [
   ['derived_generation_items_pending_exists', 'derived_generation_items', 'pending'],
   ['link_transitions_exists', 'link_transitions'],
   ['link_transitions_link_source_exists', 'link_transitions', 'link_source'],
+  ['write_gate_holds_exists', 'write_gate_holds'],
+  ['write_gate_holds_page_id_exists', 'write_gate_holds', 'page_id'],
+  ['write_gate_holds_page_candidates_exists', 'write_gate_holds', 'page_candidates'],
 ];
 
 // Probed only where `dreamVerdictsForwardReference` (the Postgres blob).
@@ -321,6 +337,10 @@ export function forwardReferenceGaps(probe: ProbeRow, dialect: ForwardReferenceB
   // the replay (CREATE INDEX IF NOT EXISTS checks columns before the name).
   const needsLinkTransitionsLinkSource = probe.link_transitions_exists
     && !probe.link_transitions_link_source_exists;
+  // v333: the blob's write_gate_holds_bound_dedupe_idx / _unbound_dedupe_idx / _page_idx name page_id and
+  // page_candidates, columns only v333 adds, so a brain at v227-v333 would wedge on the replay.
+  const needsWriteGateHoldsPageId = probe.write_gate_holds_exists
+    && (!probe.write_gate_holds_page_id_exists || !probe.write_gate_holds_page_candidates_exists);
   return {
     needsPagesBootstrap, needsLinksBootstrap, needsChunksBootstrap, needsPagesDeletedAt,
     needsMcpLogBootstrap, needsSubagentProviderId, needsChunksEmbeddingImage, needsPagesRecency,
@@ -330,7 +350,7 @@ export function forwardReferenceGaps(probe: ProbeRow, dialect: ForwardReferenceB
     needsPagesLinksExtractedAt, needsTimelineEventPageId, needsMinionJobsTimeoutAt,
     needsMinionJobsIdempotencyKey, needsMinionJobsPrivateQueue, needsMinionJobsAuthority,
     needsDreamVerdictsExpiresAt, needsFactEmbeddingIdentity, needsDerivedGenerationItemsPending,
-    needsLinkTransitionsLinkSource,
+    needsLinkTransitionsLinkSource, needsWriteGateHoldsPageId,
   };
 }
 
@@ -338,6 +358,7 @@ type ForwardReferenceGaps = ReturnType<typeof forwardReferenceGaps>;
 
 /** Probe once, then add every missing forward-referenced piece of state in master's order. */
 export async function applyForwardReferenceBootstrap(target: ForwardReferenceBootstrapTarget): Promise<void> {
+  await assertOwnedTableShapes(sql => target.probe(sql));
   const gaps = forwardReferenceGaps(await target.probe(forwardReferenceProbeSql(target.dialect)), target.dialect);
   const {
     needsPagesBootstrap, needsLinksBootstrap, needsChunksBootstrap, needsPagesDeletedAt,
@@ -348,7 +369,7 @@ export async function applyForwardReferenceBootstrap(target: ForwardReferenceBoo
     needsPagesLinksExtractedAt, needsTimelineEventPageId, needsMinionJobsTimeoutAt,
     needsMinionJobsIdempotencyKey, needsMinionJobsPrivateQueue, needsMinionJobsAuthority,
     needsDreamVerdictsExpiresAt, needsFactEmbeddingIdentity, needsDerivedGenerationItemsPending,
-    needsLinkTransitionsLinkSource,
+    needsLinkTransitionsLinkSource, needsWriteGateHoldsPageId,
   } = gaps;
 
   if (!needsPagesBootstrap && !needsLinksBootstrap && !needsChunksBootstrap
@@ -367,7 +388,7 @@ export async function applyForwardReferenceBootstrap(target: ForwardReferenceBoo
       && !needsMinionJobsPrivateQueue && !needsMinionJobsAuthority
       && !needsDreamVerdictsExpiresAt && !needsFactEmbeddingIdentity
       && !needsDerivedGenerationItemsPending
-      && !needsLinkTransitionsLinkSource) return;
+      && !needsLinkTransitionsLinkSource && !needsWriteGateHoldsPageId) return;
 
   process.stderr.write('  Schema forward-reference gap detected, applying bootstrap\n');
 
@@ -600,7 +621,7 @@ async function applyLaterColumnGaps(target: ForwardReferenceBootstrapTarget, gap
     needsPagesGeneration, needsPagesEmbeddingSignature, needsPagesLinksExtractedAt,
     needsTimelineEventPageId, needsMinionJobsTimeoutAt, needsMinionJobsIdempotencyKey,
     needsDreamVerdictsExpiresAt, needsMinionJobsPrivateQueue, needsMinionJobsAuthority,
-    needsDerivedGenerationItemsPending, needsLinkTransitionsLinkSource,
+    needsDerivedGenerationItemsPending, needsLinkTransitionsLinkSource, needsWriteGateHoldsPageId,
   } = gaps;
 
   if (needsPagesLastRetrievedAt) {
@@ -746,6 +767,15 @@ async function applyLaterColumnGaps(target: ForwardReferenceBootstrapTarget, gap
     // v302 still runs and swaps the identity index online.
     await exec(`
       ALTER TABLE link_transitions ADD COLUMN IF NOT EXISTS link_source TEXT;
+    `);
+  }
+
+  if (needsWriteGateHoldsPageId) {
+    // Columns only, exactly as v333 adds them (nullable, no default: metadata only); v333 still runs and backfills the
+    // page binding, then swaps the dedupe index for the two disjoint partial ones.
+    await exec(`
+      ALTER TABLE write_gate_holds ADD COLUMN IF NOT EXISTS page_id BIGINT;
+      ALTER TABLE write_gate_holds ADD COLUMN IF NOT EXISTS page_candidates BIGINT[];
     `);
   }
 }

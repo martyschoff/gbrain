@@ -15,7 +15,7 @@ import { opError, OperationError } from './contract.ts';
 import { hostFix } from './op-fix.ts';
 import { opAllowedForBoundClient } from './context.ts';
 import { hasScope } from '../scope.ts';
-import { callerMember } from '../access/member-facts.ts';
+import { callerMember, ownerSpeaksForItself } from '../access/member-facts.ts';
 import { buildAmbientWritebackSection } from '../facts/writeback-instructions.ts';
 import { CAPTURE_GATE_LANES, CAPTURE_LANE_LABELS, captureGateDecision, resolveWritebackConfig, type WritebackMode } from '../facts/writeback-config.ts';
 import {
@@ -75,7 +75,7 @@ function ruleFor(res: AgentWritebackResolution, mode: WritebackMode, ctx: Operat
     visibility: res.operator.visibility,
     extractFactsAvailable: callerCan(ctx, EXTRACT_FACTS_OP),
     origin,
-    ...(ctx.remote !== false && callerMember() ? { member: true } : {}),
+    ...(ctx.remote !== false && callerMember() && !ownerSpeaksForItself(ctx) ? { member: true } : {}),
   });
 }
 
@@ -205,9 +205,9 @@ const memory_conversation_mode: Operation = {
   mutating: true,
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  description: 'Use when the user says "save everything from here" (all) or "stop saving" (off): returns this conversation\'s memory rule. Stores nothing.',
+  description: 'Returns this conversation\'s memory rule when user says "save everything" (all) or "stop saving" (off). Stores nothing.',
   params: {
-    mode: { type: 'string', required: true, enum: [...CONVERSATION_MODES], description: 'all | salient | off (explicit saves only) | brain (this brain\'s mode).' },
+    mode: { type: 'string', required: true, enum: [...CONVERSATION_MODES], description: 'all | salient | off (explicit only) | brain (brain default).' },
   },
   scope: 'write',
   area: 'memory-settings',

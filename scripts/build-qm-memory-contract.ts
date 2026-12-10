@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * GST-359 D: docs/contracts/qm-memory-provider/v1.json to v4.json, the QM memory-provider contracts, generated from the
+ * GST-359 D: docs/contracts/qm-memory-provider/v1.json to v5.json, the QM memory-provider contracts, generated from the
  * live operation registry, the actor model and the error catalogue. test/qm-memory-contract.test.ts fails on drift.
  *   bun scripts/build-qm-memory-contract.ts          write every fixture
  *   bun scripts/build-qm-memory-contract.ts --check  exit 1 when a committed fixture is stale
@@ -9,6 +9,7 @@
  * GST-1158 F1 v3 adds the personal tools (own DM, read as the attested person) with frozen result shapes, forget_fact
  * among them, and each memory_recall fact's arm (F5). GST-2407 v4 adds memory_propose (an owner-approved write on a shared
  * page) with its proposal receipt, the E1 scope_read marking on each personal tool, and each memory_recall fact's own_page.
+ * GST-2407 v5 marks context_pack scope_read: a call that names its source reads only that source as its audience.
  */
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -24,20 +25,69 @@ import { IDEMPOTENCY_KEY_RE, MEMORY_RECALL_MAX_CHARS, MEMORY_RECALL_QUERY_CHARS,
 import { WRITE_REQUEST_STATES } from '../src/core/persistence/types.ts';
 import { TERMINAL_STATES } from '../src/core/persistence/model.ts';
 
-export type QmContractVersion = 1 | 2 | 3 | 4;
+export type QmContractVersion = 1 | 2 | 3 | 4 | 5;
 export const QM_CONTRACT_PATHS: Record<QmContractVersion, string> = {
   1: join(import.meta.dir, '..', 'docs', 'contracts', 'qm-memory-provider', 'v1.json'),
   2: join(import.meta.dir, '..', 'docs', 'contracts', 'qm-memory-provider', 'v2.json'),
   3: join(import.meta.dir, '..', 'docs', 'contracts', 'qm-memory-provider', 'v3.json'),
   4: join(import.meta.dir, '..', 'docs', 'contracts', 'qm-memory-provider', 'v4.json'),
+  5: join(import.meta.dir, '..', 'docs', 'contracts', 'qm-memory-provider', 'v5.json'),
 };
 export const QM_CONTRACT_PATH = QM_CONTRACT_PATHS[1];
+/** The personal tools v4 marks scope_read, frozen: context_pack is marked from v5 on. */
+const V4_SCOPE_READ_OPS: ReadonlySet<string> = new Set(['entity', 'find_experts', 'get_backlinks', 'get_page', 'get_timeline', 'query', 'volunteer_context', 'whois']);
 /** The arguments v1 publishes per tool, frozen: later arguments appear from v2 on. */
 const V1_PARAMS: Record<string, readonly string[]> = { memory_recall: ['query', 'max_chars', 'acting_user'], memory_write: ['facts', 'idempotency_key', 'acting_user'] };
 /** The arguments v2 publishes per tool, frozen: #8694's query_keep appears from v3 on. */
+/** Params an op gained after v5 was published; v1 to v5 render without them (lane 3 P1: context_pack's profile; GST-4959: include_meta). */
+export const PARAMS_AFTER_V5: Record<string, readonly string[]> = {
+  context_pack: ['profile', 'include_rules', 'at_risk'],
+  entity: ['include_meta'],
+  query: ['include_meta'],
+  recall: ['include_meta'],
+  search: ['include_meta'],
+};
 const V2_PARAMS: Record<string, readonly string[]> = { memory_recall: [...V1_PARAMS.memory_recall!, 'source_id', 'source_ids'], memory_write: [...V1_PARAMS.memory_write!, 'source_id'] };
 /** The deferred operations v1 published, frozen: GST-1158 F9 deferred more from v2 on. */
 const V1_DEFERRED_OPS: readonly string[] = ['capture', 'extract_facts', 'list_write_conflicts', 'takes_add', 'takes_resolve', 'takes_supersede', 'takes_update'];
+/**
+ * Operations deferred after v5 was published (GBRA-504 promote_guest_note, nightly learning keep and undo, GST-3825 household_add and household_mark, GST-3824 log_action and policy_reserve, GST-3827 correct). A published version never changes, so v1 to
+ * v5 leave them out and every later version lists them; an attested call is refused them either way.
+ */
+const DEFERRED_AFTER_V5: ReadonlySet<string> = new Set(['promote_guest_note', 'learned_keep', 'learned_undo', 'household_add', 'household_mark', 'log_action', 'policy_reserve', 'correct']);
+/** Tool text v3 to v5 published before it changed, frozen: GST-3256 added phone numbers to whois; GST-3338 said query's autocut is off by default; GST-3786 said get_page grep's a|b matches either side; GST-4959 tightened tool/param copy for schema budget; GST-4960 trimmed context_pack text and widened entities to array or CSV. */
+const V5_SOURCE_IDS_DESC = 'Narrow to these sources (omit or [] for all you can read).';
+export const V5_TOOL_TEXT: Record<string, { description?: string; params: Record<string, string> }> = {
+  whois: {
+    description: 'Exact identity lookup: entity pages whose email, title or declared alias equals an email address or name, ignoring case, accents and quotes. Never fuzzy: empty matches means no exact match; ambiguous means several.',
+    params: { query: "Email address or name, e.g. 'alice@acme-example.com'." },
+  },
+  entity: {
+    description: 'Person/company/account card, zero LLM. Previews are not evidence: fetch the page before stating status or dates. Miss: found:false with near matches (create_safety). Facts: recall.',
+    params: { names: 'Or up to 50 names/codes at once: compact rows.' },
+  },
+  find_experts: { params: { source_ids: V5_SOURCE_IDS_DESC } },
+  get_timeline: { params: { source_ids: V5_SOURCE_IDS_DESC } },
+  query: {
+    params: {
+      autocut: 'Default on (never empty); false: full top-K for breadth.',
+      query: 'Question or topic (required unless image).',
+      types: "Page types, e.g. ['person'].",
+      return_unit: 'Default auto: whole conversations.',
+      source_ids: V5_SOURCE_IDS_DESC,
+    },
+  },
+  volunteer_context: { params: { source_ids: V5_SOURCE_IDS_DESC } },
+  get_page: { params: { grep: 'Only the paragraphs containing this text (case-insensitive substring, not a regex), with line numbers and total_matches.', section: 'Only the section under this heading (case-insensitive, first match), with its heading_path.' } },
+  context_pack: {
+    description: 'Core memory, budget-packed cards, open threads and hot facts for up to 8 entities, zero LLM. Call at session start and after compaction.',
+    params: { budget_tokens: 'Token budget; cards pack first.' },
+  },
+};
+/** Param JSON Schemas v3 to v5 published before their type widened (GST-4960: context_pack.entities gained string[]). */
+export const V5_PARAM_SCHEMAS: Record<string, Record<string, Record<string, unknown>>> = {
+  context_pack: { entities: { type: 'string', description: 'Comma-separated names or slugs (max 8).' } },
+};
 /** Catalogue summaries v1 published before they changed, frozen. */
 const V1_SUMMARIES: Record<string, string> = {
   actor_not_attested: "A call named the person it serves (the x-qm-actor header or the acting_user argument) in a way gbrain does not honour: the credential holds no attest right, the operation is not in its attested operations, the argument differs from the header or comes without an attested header, or the id is not 1-256 visible ASCII characters; or a write that saves only as an attested person (memory_write) named none; or the request carries x-qm-audience, a channel audience gbrain does not serve yet. Nothing was read or written.",
@@ -161,10 +211,17 @@ function toolEntry(name: string, version: QmContractVersion) {
   const op = operations.find(o => o.name === name);
   if (!op) throw new Error(name + ' is not in the operation registry');
   const frozen = version === 1 ? V1_PARAMS[name] : version === 2 ? V2_PARAMS[name] : undefined;
-  const params = Object.entries(op.params).filter(([k]) => !frozen || frozen.includes(k));
+  const later = version <= 5 ? PARAMS_AFTER_V5[name] ?? [] : [];
+  const params = Object.entries(op.params).filter(([k]) => (!frozen || frozen.includes(k)) && !later.includes(k));
+  const text = version <= 5 ? V5_TOOL_TEXT[name] : undefined;
+  const schemas = version <= 5 ? V5_PARAM_SCHEMAS[name] : undefined;
   return {
-    name, description: op.description, scope: op.scope ?? 'read', mutating: op.mutating === true,
-    input_schema: { type: 'object', properties: Object.fromEntries(params.map(([k, v]) => [k, paramDefToSchema(v)])),
+    name, description: text?.description ?? op.description, scope: op.scope ?? 'read', mutating: op.mutating === true,
+    input_schema: { type: 'object', properties: Object.fromEntries(params.map(([k, v]) => {
+      if (schemas?.[k]) return [k, schemas[k]];
+      const schema = paramDefToSchema(v);
+      return [k, text?.params[k] ? { ...schema, description: text.params[k] } : schema];
+    })),
       required: params.filter(([, v]) => v.required).map(([k]) => k) },
   };
 }
@@ -174,6 +231,7 @@ export function buildQmMemoryContract(version: QmContractVersion): Record<string
   const v2 = version > 1;
   const v3 = version > 2;
   const v4 = version > 3;
+  const v5 = version > 4;
   const codes: readonly (keyof typeof CODES)[] = v4 ? [...ERROR_CODES, 'permission_denied', 'page_not_found', 'result_too_large', 'idempotency_conflict', 'proposals_pending_limit', 'source_changed'] : v3 ? [...ERROR_CODES, 'permission_denied', 'page_not_found', 'result_too_large'] : v2 ? [...ERROR_CODES, 'permission_denied'] : ERROR_CODES;
   const base: Record<string, string | undefined> = v2 ? { ...ERROR_NOTES,
     actor_not_attested: 'With no x-qm-actor header, acting_user is accepted only from a credential bound to a member and only naming that member (its member id or a canonical id linked to it); the call then runs exactly as the credential.',
@@ -194,7 +252,7 @@ export function buildQmMemoryContract(version: QmContractVersion): Record<string
         ? 'optional; on an attested call it must equal the header; with no header it is accepted only from a credential bound to a member and only naming that member (its member id or a canonical id linked to it), and the call then runs exactly as the credential; never chooses the person on its own'
         : 'optional; must equal the header; never chooses the person on its own',
       actor_id: { pattern: EXTERNAL_ID_RE.source, case_folding: false },
-      system: 'qm', default_attest_ops: [...DEFAULT_ATTEST_OPS], deferred_ops: v2 ? [...ACTOR_DEFERRED_OPS].sort() : [...V1_DEFERRED_OPS],
+      system: 'qm', default_attest_ops: [...DEFAULT_ATTEST_OPS], deferred_ops: v2 ? [...ACTOR_DEFERRED_OPS].filter(op => version > 5 || !DEFERRED_AFTER_V5.has(op)).sort() : [...V1_DEFERRED_OPS],
       audit: 'the audit trail and stored writes record the canonical external id as sent, with its linked member',
     },
     tools: [...QM_MEMORY_OPS, ...(v4 ? ['memory_propose'] : [])].sort().map(name => toolEntry(name, version)),
@@ -208,11 +266,13 @@ export function buildQmMemoryContract(version: QmContractVersion): Record<string
       ...(v4 ? { scope_read: {
         marked: 'scope_read: true: a call that names sources (source_id, source_ids or all_sources, where the tool\'s input_schema declares them) reads those sources as their audience, never as the person, as memory_recall\'s scope_read does: no member-page fact, no page restricted to named readers, and privacy is never relaxed',
         every_source: "under a scope read, source_id '__all__', '__all__' in source_ids and all_sources: true are refused with invalid_params; nothing is read",
-        unmarked: 'scope_read: false: the tool reads as the person whatever the call names; context_pack refuses a call that names sources or entity_refs with invalid_params (nothing is read) unless the credential reads named sources as the person',
+        unmarked: v5 ? 'scope_read: false: the tool reads as the person whatever the call names'
+          : 'scope_read: false: the tool reads as the person whatever the call names; context_pack refuses a call that names sources or entity_refs with invalid_params (nothing is read) unless the credential reads named sources as the person',
+        ...(v5 ? { context_pack: 'a context_pack scope read names one source in source_id and reads only it: entities, cards, core memory, the counterparty brief and hot facts; entity_refs also name sources, and each must carry that same source_id; a call with entity_refs and no source_id (source_ids alone names none), an entity_refs entry in another source, or session_id is refused with invalid_params, and nothing is read; with --attest-read person the pack reads as the person, narrowed to source_id the same way' } : {}),
         as_person: 'a credential the brain operator binds with --attest-read person reads named sources as the person instead, narrowed to those sources',
         without_sources: 'the person read (read_as above)',
       } } : {}),
-      tools: [...QM_PERSONAL_OPS].sort().map(name => ({ ...toolEntry(name, version), personal_only: true, ...(v4 ? { scope_read: SCOPE_READ_OPS.has(name) } : {}), result: PERSONAL_RESULTS[name],
+      tools: [...QM_PERSONAL_OPS].sort().map(name => ({ ...toolEntry(name, version), personal_only: true, ...(v4 ? { scope_read: (v5 ? SCOPE_READ_OPS : V4_SCOPE_READ_OPS).has(name) } : {}), result: PERSONAL_RESULTS[name],
         ...(v4 && name === 'get_write_request' ? { proposal_receipt: 'the fields and states in result are a write\'s receipt; a request_id from memory_propose that no write holds yet answers memory_propose.receipt instead, with its own fields and states (awaiting_owner, denied, expired, cancelled, failed, conflict)' } : {}) })),
     } } : {}),
     memory_recall: {
@@ -314,7 +374,7 @@ export function renderQmMemoryContract(version: QmContractVersion): string {
 
 if (import.meta.main) {
   let stale = false;
-  for (const version of [1, 2, 3, 4] as const) {
+  for (const version of [1, 2, 3, 4, 5] as const) {
     const path = QM_CONTRACT_PATHS[version];
     const fresh = renderQmMemoryContract(version);
     if (process.argv.includes('--check')) {

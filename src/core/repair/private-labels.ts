@@ -22,12 +22,12 @@
  * (class, page id) order under a hash, with every category's count over the scope before
  * and after the window; --apply --expect <hash> applies exactly that window, re-deciding
  * each page against its live revision and labels first. A bare --apply is refused. Each
- * item is one revision-bound maintenance write, so it keeps the page's trust tier (no
- * trust_tier marker, no lower_page proposal) and its gate markers: a managed brain
- * publishes it through the maintenance door (the Git door on a repo source) with keep_trust,
- * an unmanaged one imports it in a maintenance transaction under the page lock, also
- * keeping the stored tier. readable_by and folder
- * rules are left as they are.
+ * item is one revision-bound label-only write (repair/label-write.ts), so it keeps the page's
+ * trust tier (no trust_tier marker, no lower_page proposal) and its gate markers: a managed
+ * brain publishes it through the maintenance door (the Git door on a repo source) with
+ * keep_trust and its label edit, so the page's file changes only in the removed or re-added
+ * label lines (GST-2468); an unmanaged one imports it in a maintenance transaction under the
+ * page lock, also keeping the stored tier. readable_by and folder rules are left as they are.
  *
  * The preview also counts, per window and by category, the pages whose only privacy is a listed
  * page's label and that the window would expose with it (`dependents`, never slugs): derived_from
@@ -49,23 +49,24 @@
  */
 import type { BrainEngine } from '../engine.ts';
 import { serializePageToMarkdown } from '../markdown.ts';
+import { openTwins, openTwinsLines, openTwinsWarning, type OpenTwins } from '../access/open-twins.ts';
+import { ownerMemberId } from '../access/owner.ts';
 import { opError, type OperationContext } from '../ops/contract.ts';
-import { maintenanceTransaction } from '../persistence/attribution.ts';
-import { withTrustKeep } from '../persistence/context.ts';
-import { maintenancePreflight, publishMaintenancePage, publishMaintenancePages, type MaintenanceAuthority } from '../persistence/prepared-maintenance.ts';
+import { maintenancePreflight, publishMaintenancePages, type MaintenanceAuthority } from '../persistence/prepared-maintenance.ts';
+import { isPlainLabelValue, type LabelEdit } from '../persistence/label-edit.ts';
+import { filesInCheckout, labelFileRefusal, writeLabelPage } from './label-write.ts';
 import { getWriteRequest } from '../persistence/journal.ts';
 import { isTerminal } from '../persistence/model.ts';
 import { requestPrincipalForContext } from '../persistence/page-mutations.ts';
 import { digest } from '../persistence/digest.ts';
 import { modeRequiresSynopsis } from '../embedding-context.ts';
 import { chunkGenerationFilter } from '../search/safe-chunks.ts';
-import { importFromContent } from '../import-file.ts';
 import { isSegmentedPage } from '../page-body/page-shape.ts';
-import { managedPersistenceEnabled } from '../persistence/ownership.ts';
 import { clearApprovedSet, loadApprovedSet, previewChangedError, previewHash, saveApprovedSet } from '../persistence/preview-approval.ts';
 import { PRIVACY_ALIASES, privacyAliasSql, privacyPartSql, privateSnapshotFilterFragment, readHonorAliases } from '../search/private-visibility.ts';
 import { asciiLower } from '../edge-whitespace.ts';
 import { afterCursor, repairRequestId, type RepairHandler, type RepairItem, type RepairItemOutcome, type RepairPlan, type RepairPlanOptions, type RepairScope, type RepairSettlement } from './core.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 
 export type ClearClass = 'alias' | 'alias-and-visibility' | 'git-publish';
 export type KeepClass = 'pinned_question' | 'derived' | 'strong_alias' | 'explicit_visibility';
@@ -114,7 +115,8 @@ export function classifyPrivateLabel(row: Pick<LabelRow, 'type' | 'frontmatter' 
 }
 
 /** Live pages of the sources that a label makes private, in page id order (`ids` narrows to those pages). */
-async function scanLabelled(engine: BrainEngine, sourceIds: string[], visit: (row: LabelRow) => void, ids?: number[]): Promise<void> {
+export async function scanLabelled(engine: BrainEngine, sourceIds: string[], visit: (row: LabelRow) => void, ids?: number[]): Promise<void> {
+  requireLegacyPart5Sql(engine, 'listLabelledPages');
   for (let after = 0; ;) {
     const rows = await engine.executeRaw<LabelRow>(`SELECT p.id, p.source_id, p.slug, p.type, p.frontmatter, p.knowledge_revision::text AS revision,
         COALESCE(p.body_bytes, 0) AS chars, COALESCE(s.config->>'canonical' = 'git', false) AS git
@@ -194,7 +196,8 @@ async function planClear(engine: BrainEngine, scope: RepairScope, selection: Sel
  * page stays restorable. A line restore cannot trust (not an object, a page id that is not a positive integer, a key
  * other than access or visibility: private, a value that is not a string) is counted unreadable and never planned.
  */
-async function planRestore(engine: BrainEngine, scope: RepairScope, selection: Selection, ledger: PrivateLabelsLedger) {
+export async function planRestore(engine: BrainEngine, scope: RepairScope, selection: Selection, ledger: PrivateLabelsLedger) {
+  requireLegacyPart5Sql(engine, 'listLiveLabelRows');
   let unreadable = ledger.unreadable;
   const pages = new Set<string>();
   const latest = new Map<string, { removal: LedgerLine; landed?: LedgerLine }>();
@@ -227,41 +230,87 @@ async function planRestore(engine: BrainEngine, scope: RepairScope, selection: S
 }
 
 /**
+ * The pages of a source in `from` (source_id, slug) whose frontmatter can name one of its slugs: `event.depth` alone with
+ * `depthOnly`, else also `source_slug` and a `derived_from` string or array entry, with or without `.md`. Each source's
+ * slugs, 100 at a time, make one jsonpath filter that idx_pages_frontmatter answers in a single scan (every GIN scan reads
+ * the index's whole pending list, so a scan per slug and shape cost more than the full read it replaced on a brain with
+ * recent writes). A slug that reads as a JSON number or boolean is also matched as that scalar, since `->>` and
+ * jsonb_array_elements_text read one as its text; a number with an exponent over three digits is matched as text only,
+ * since the jsonpath cast of one (`1e999999`) overflows numeric and would fail the whole lookup.
+ */
+function namingSql(from: string, depthOnly = false): string {
+  const test = depthOnly ? `'@.event.depth == ' || f.v`
+    : `'@.source_slug == ' || f.v || ' || @.event.depth == ' || f.v || ' || @.derived_from == ' || f.v || ' || @.derived_from == ' || to_jsonb(n.slug || '.md')::text`;
+  return `SELECT p.id, p.source_id, p.slug, p.frontmatter ? 'derived_from' AS declares FROM (
+      SELECT n.source_id, ('$ ? (' || string_agg(${test}, ' || ') || ')')::jsonpath AS path
+        FROM (SELECT DISTINCT source_id, slug, (dense_rank() OVER (PARTITION BY source_id ORDER BY slug) - 1) / 100 AS part FROM ${from} r) n
+        CROSS JOIN LATERAL (SELECT to_jsonb(n.slug)::text AS v UNION ALL SELECT n.slug WHERE n.slug ~ '^(-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]{1,3})?|true|false)$') f
+        GROUP BY n.source_id, n.part) q
+      JOIN LATERAL (SELECT p.id, p.source_id, p.slug, p.frontmatter FROM pages p WHERE p.frontmatter @? q.path AND p.source_id = q.source_id OFFSET 0) p ON true`;
+}
+
+/**
  * The windowDependents statement: (id, cleared_id, category) for each exposed page and the cleared page it is tied to, from
  * the cleared pages ($1 ids, $2 source ids, $3 slugs, $4 comma-joined label keys). It never pairs every page with every
  * cleared page: one scan of the window's sources lists each page's references (source_slug, event.depth, each
  * derived_from slug without `.md`), and every tie is an equality join of those references, or of concept-provenance
  * links through idx_links_to, to the cleared pages. The postimage is the pages table shadowed with the window's keys
  * removed; its privacy rules read only candidate pages and the pages they name.
+ *
+ * GST-2689 `remove`: the postimage is the pages table with the cleared pages removed instead (their rows, so the links to
+ * them go too), `keys` is unused, an atom also ties to the page a rename moved its `source_slug` to (slug_aliases and
+ * slug_rename_history, read before a purge scrubs them). Its references are read only from the pages that can name a
+ * cleared page, found through idx_pages_frontmatter (a containment probe per reference shape, for each cleared slug and
+ * each slug a rename moved to it), and from the events whose `event.depth` names one of those pages, so the statement
+ * costs the same on a large source as on a small one; the probes find a superset and `refs` keeps only exact matches.
+ * A page that names readers is judged by the same privacy rules, since readable_by never relaxes them: it is returned
+ * when the removal would open it to its listed readers. A soft-deleted page is a candidate too, since a restore brings it
+ * back with the origin row gone, and so is a removed page tied to another removed page (judged on its own row, against
+ * the postimage), since another hold may keep it from the purge.
  */
-export function dependentsSql(): string {
+export function dependentsSql(mode: 'clear' | 'remove' = 'clear'): string {
+  const remove = mode === 'remove';
+  const live = (sql: string) => remove ? '' : sql;
   return `WITH cleared AS MATERIALIZED (
-      SELECT * FROM unnest($1::integer[], $2::text[], $3::text[], $4::text[]) AS c(id, source_id, slug, keys)),
-    refs AS MATERIALIZED (SELECT p.id, p.source_id, p.slug, p.deleted_at, r.kind, r.ref FROM pages p
+      SELECT * FROM unnest($1::integer[], $2::text[], $3::text[], $4::text[]) AS c(id, source_id, slug, keys)),${remove ? `
+    named AS MATERIALIZED (SELECT c.source_id, c.slug FROM cleared c
+      UNION SELECT a.source_id, a.alias_slug FROM cleared c JOIN slug_aliases a ON a.source_id = c.source_id AND a.canonical_slug = c.slug AND a.notes = 'rename'
+      UNION SELECT m.source_id, m.old_slug FROM cleared c JOIN slug_rename_history m ON m.source_id = c.source_id AND m.new_slug = c.slug),
+    naming AS MATERIALIZED (${namingSql('named')}),
+    depth_naming AS MATERIALIZED (${namingSql('(SELECT DISTINCT source_id, slug FROM naming WHERE declares)', true)}),` : ''}
+    refs AS MATERIALIZED (SELECT p.id, p.source_id, p.slug, p.deleted_at, r.kind, r.ref FROM ${remove ? `(SELECT id FROM naming UNION SELECT id FROM depth_naming) k
+      JOIN LATERAL (SELECT pages.id, pages.source_id, pages.slug, pages.deleted_at, pages.frontmatter FROM pages WHERE pages.id = k.id OFFSET 0) p ON true` : 'pages p'}
       CROSS JOIN LATERAL (SELECT 'source_slug' AS kind, p.frontmatter->>'source_slug' AS ref
         UNION ALL SELECT 'depth', p.frontmatter->'event'->>'depth'
         UNION ALL SELECT 'declared', regexp_replace(declared.slug, '\\.md$', '') FROM jsonb_array_elements_text(
           CASE jsonb_typeof(p.frontmatter->'derived_from') WHEN 'array' THEN p.frontmatter->'derived_from'
-            WHEN 'string' THEN jsonb_build_array(p.frontmatter->'derived_from') ELSE '[]'::jsonb END) AS declared(slug)) r
+            WHEN 'string' THEN jsonb_build_array(p.frontmatter->'derived_from') ELSE '[]'::jsonb END) AS declared(slug)${remove ? `
+        UNION ALL SELECT 'source_slug', renamed.canonical_slug FROM slug_aliases renamed WHERE renamed.source_id = p.source_id
+          AND renamed.alias_slug = p.frontmatter->>'source_slug' AND renamed.notes = 'rename'
+        UNION ALL SELECT 'source_slug', moved.new_slug FROM slug_rename_history moved WHERE moved.source_id = p.source_id
+          AND moved.old_slug = p.frontmatter->>'source_slug'` : ''}) r
       WHERE p.source_id = ANY($2::text[]) AND r.ref IS NOT NULL),
     hits AS MATERIALIZED (SELECT r.id, r.source_id, r.slug, r.deleted_at, r.kind, c.id AS cleared_id
       FROM refs r JOIN cleared c ON c.source_id = r.source_id AND c.slug = r.ref),
     provenance AS MATERIALIZED (SELECT l.from_page_id, x.cleared_id, x.source_id
       FROM (SELECT c.id, c.id AS cleared_id, c.source_id FROM cleared c UNION ALL SELECT h.id, h.cleared_id, h.source_id FROM hits h WHERE h.kind = 'source_slug') x
       JOIN links l ON l.to_page_id = x.id WHERE l.link_source = 'concept-provenance' AND l.link_type = 'synthesized_from'),
-    ties AS (SELECT h.id, h.cleared_id FROM hits h WHERE h.deleted_at IS NULL
+    ties AS (SELECT h.id, h.cleared_id FROM hits h${live(' WHERE h.deleted_at IS NULL')}
       UNION ALL SELECT r.id, h.cleared_id FROM hits h JOIN refs r ON r.source_id = h.source_id AND r.kind = 'depth' AND r.ref = h.slug
-        WHERE h.kind = 'declared' AND r.deleted_at IS NULL
-      UNION ALL SELECT p.id, t.cleared_id FROM provenance t JOIN pages p ON p.id = t.from_page_id AND p.source_id = t.source_id AND p.deleted_at IS NULL),
-    candidates AS MATERIALIZED (SELECT DISTINCT t.id, t.cleared_id FROM ties t WHERE NOT EXISTS (SELECT 1 FROM cleared x WHERE x.id = t.id)),
-    public_after AS MATERIALIZED (WITH pages AS NOT MATERIALIZED (SELECT pg.id, pg.source_id, pg.slug, pg.type, pg.deleted_at,
+        WHERE h.kind = 'declared'${live(' AND r.deleted_at IS NULL')}
+      UNION ALL SELECT p.id, t.cleared_id FROM provenance t JOIN pages p ON p.id = t.from_page_id AND p.source_id = t.source_id${live(' AND p.deleted_at IS NULL')}),
+    candidates AS MATERIALIZED (SELECT DISTINCT t.id, t.cleared_id FROM ties t WHERE ${remove ? 't.id <> t.cleared_id' : 'NOT EXISTS (SELECT 1 FROM cleared x WHERE x.id = t.id)'}),${remove ? `
+    candidate_rows AS MATERIALIZED (SELECT a.id, a.source_id, a.slug, a.type, a.frontmatter FROM (SELECT DISTINCT id FROM candidates) k
+      JOIN LATERAL (SELECT pages.id, pages.source_id, pages.slug, pages.type, pages.frontmatter FROM pages WHERE pages.id = k.id OFFSET 0) a ON true),` : ''}
+    public_after AS MATERIALIZED (WITH pages AS NOT MATERIALIZED (${remove ? `SELECT pg.id, pg.source_id, pg.slug, pg.type, pg.deleted_at, pg.frontmatter
+        FROM pages pg WHERE pg.id <> ALL($1::integer[])` : `SELECT pg.id, pg.source_id, pg.slug, pg.type, pg.deleted_at,
           CASE WHEN c.id IS NULL THEN pg.frontmatter ELSE pg.frontmatter - string_to_array(c.keys, ',') END AS frontmatter
-        FROM pages pg LEFT JOIN cleared c ON c.id = pg.id)
-      SELECT after_clear.id FROM (SELECT a.id, a.source_id, a.slug, a.type, a.frontmatter FROM (SELECT DISTINCT id FROM candidates) k
-        JOIN pages a ON a.id = k.id OFFSET 0) after_clear WHERE ${privacyPartSql('after_clear')})
+        FROM pages pg LEFT JOIN cleared c ON c.id = pg.id`})
+      SELECT after_clear.id FROM (${remove ? 'SELECT * FROM candidate_rows' : `SELECT a.id, a.source_id, a.slug, a.type, a.frontmatter FROM (SELECT DISTINCT id FROM candidates) k
+        JOIN pages a ON a.id = k.id`} OFFSET 0) after_clear WHERE ${privacyPartSql('after_clear', true)})
     SELECT cand.id, cand.cleared_id, CASE WHEN p.type = 'event' AND p.frontmatter->>'captured_via' LIKE 'life-chronicle:%' THEN 'life_chronicle'
         WHEN p.type = 'atom' THEN 'atom' WHEN p.type = 'concept' AND p.frontmatter->>'synthesized_by' IS NOT NULL THEN 'concept' ELSE 'derived_from' END AS category
-      FROM candidates cand JOIN pages p ON p.id = cand.id
+      FROM candidates cand JOIN ${remove ? 'candidate_rows' : 'pages'} p ON p.id = cand.id
       WHERE cand.id IN (SELECT id FROM public_after) AND NOT ${privacyPartSql('p')}
       ORDER BY cand.id, cand.cleared_id`;
 }
@@ -276,7 +325,8 @@ type Dependents = { derived_from: number; atom: number; concept: number; life_ch
  * The postimage is the pages table shadowed with the window's keys removed. Also returned, per cleared page id, the
  * exposed page ids tied to it: the preview hash binds them, and apply refuses a window that would expose a page outside them.
  */
-async function windowDependents(engine: BrainEngine, window: Approved[]): Promise<{ counts: Dependents; exposes: Map<number, number[]> }> {
+export async function windowDependents(engine: BrainEngine, window: Approved[]): Promise<{ counts: Dependents; exposes: Map<number, number[]> }> {
+  requireLegacyPart5Sql(engine, 'listClearDependents');
   const counts: Dependents = { derived_from: 0, atom: 0, concept: 0, life_chronicle: 0 };
   const exposes = new Map<number, number[]>();
   const clears = window.filter(entry => entry.mode === 'clear');
@@ -292,36 +342,6 @@ async function windowDependents(engine: BrainEngine, window: Approved[]): Promis
     exposes.set(Number(row.cleared_id), [...(exposes.get(Number(row.cleared_id)) ?? []), id]);
   }
   return { counts, exposes };
-}
-
-/**
- * GST-2128 item 1: on a brain without managed persistence, the pages with a recorded file (`source_path`) in a source that
- * has a checkout (`local_path`, or `sync.repo_path` for the default source), by page id. This repair writes only the
- * database there, so the file would put the label back at the next sync or re-import. The core reads no filesystem
- * (GBRA-248), so a recorded file that is gone still counts, which only holds a page. Empty on a managed brain.
- */
-async function filesInCheckout(engine: BrainEngine, pageIds: number[]): Promise<Map<number, string>> {
-  if (!pageIds.length || await managedPersistenceEnabled(engine)) return new Map();
-  const rows = await engine.executeRaw<{ id: number; source_id: string; source_path: string; local_path: string | null }>(`SELECT p.id, p.source_id, p.source_path, s.local_path
-    FROM pages p JOIN sources s ON s.id = p.source_id WHERE p.id = ANY($1::integer[]) AND p.source_path IS NOT NULL`, [pageIds], bounded);
-  const repoPath = rows.some(row => row.source_id === 'default' && !row.local_path) ? await engine.getConfig('sync.repo_path') : null;
-  return new Map(rows.flatMap(row => (row.local_path ?? (row.source_id === 'default' ? repoPath : null)) ? [[Number(row.id), row.source_path] as const] : []));
-}
-
-/**
- * Unmanaged brains: the legacy maintenance import (an owner path: no write gate, no trust marker, gate markers kept),
- * under withTrustKeep so the page keeps its stored tier, bound to the previewed revision under the page lock. The revision
- * it wrote; null when the page moved.
- */
-async function importAtRevision(engine: BrainEngine, entry: Approved, revision: string, content: string, embed: boolean): Promise<string | null> {
-  return maintenanceTransaction(engine, async tx => {
-    await tx.lockPageKeys([{ sourceId: entry.source_id, slug: entry.slug }]);
-    if ((await tx.readPageSnapshot(entry.slug, { sourceId: entry.source_id }))?.revision !== revision) return null;
-    const result = await withTrustKeep(tx, ['pages'], () => importFromContent(tx, entry.slug, content, { sourceId: entry.source_id, noEmbed: !embed, preserveGateMarkers: true }));
-    if (result.status === 'error') throw opError('invalid_params', `${entry.source_id}:${entry.slug} was not written: ${result.error ?? 'the import refused it'}`,
-      'Preview gbrain repair private-labels again; the page is listed with its current state.');
-    return (await tx.readPageSnapshot(entry.slug, { sourceId: entry.source_id }))?.revision ?? null;
-  });
 }
 
 /** GBRA-443: lines this run appended to its ledger, by phase (the apply result's ledger_rows_written and ledger_rows), kept on the ledger it was handed. */
@@ -346,16 +366,23 @@ function triedBefore(ledger: PrivateLabelsLedger | undefined, brainId: string): 
 }
 
 /** GBRA-443: the listed items whose write embeds: a label-only edit keeps every stored vector except on a page stored under per-chunk synopsis; a page with a chunk that has no vector yet is counted too. */
-async function reembedding(engine: BrainEngine, items: LabelsItem[]): Promise<LabelsItem[]> {
+export async function reembedding(engine: BrainEngine, items: LabelsItem[]): Promise<LabelsItem[]> {
   if (!items.length) return [];
+  requireLegacyPart5Sql(engine, 'listContextualRetrievalModes');
   const ids = items.map(item => item.entry.page_id);
   const rows = await engine.executeRaw<{ id: number; mode: string }>(`SELECT id, contextual_retrieval_mode AS mode FROM pages
     WHERE id = ANY($1::integer[]) AND contextual_retrieval_mode IS NOT NULL`, [ids], bounded);
-  const unembedded = await engine.executeRaw<{ id: number }>(`SELECT DISTINCT cc.page_id AS id FROM content_chunks cc JOIN pages p ON p.id = cc.page_id
-    WHERE cc.page_id = ANY($1::integer[]) AND cc.embedding IS NULL AND ${chunkGenerationFilter('p', 'cc')}`, [ids], bounded);
+  const unembedded = await listUnembeddedChunkPages(engine, ids);
   const embeds = new Set([...rows.filter(row => modeRequiresSynopsis(row.mode as Parameters<typeof modeRequiresSynopsis>[0])).map(row => Number(row.id)),
     ...unembedded.map(row => Number(row.id))]);
   return items.filter(item => embeds.has(item.entry.page_id));
+}
+
+/** Pages in the pending label window with an eligible chunk that still lacks an embedding. */
+export async function listUnembeddedChunkPages(engine: BrainEngine, ids: number[]): Promise<Array<{ id: number }>> {
+  requireLegacyPart5Sql(engine, 'listUnembeddedChunkPages');
+  return engine.executeRaw<{ id: number }>(`SELECT DISTINCT cc.page_id AS id FROM content_chunks cc JOIN pages p ON p.id = cc.page_id
+    WHERE cc.page_id = ANY($1::integer[]) AND cc.embedding IS NULL AND ${chunkGenerationFilter('p', 'cc')}`, [ids], bounded);
 }
 
 const CHANGED: RepairItemOutcome = { applied: false, outcome: 'changed_since_preview' };
@@ -382,6 +409,9 @@ async function prepareWrite(ctx: OperationContext, item: LabelsItem): Promise<Re
     next = Object.fromEntries(Object.entries(frontmatter).filter(([key]) => !Object.hasOwn(labels, key)));
   } else {
     if (Object.keys(labels).some(key => Object.hasOwn(frontmatter, key))) return { outcome: CHANGED };
+    if (!Object.values(labels).every(isPlainLabelValue)) {
+      return { outcome: { applied: false, outcome: 'label_not_plain', reason: `${describeLabels(labels)} cannot be written back as plain label lines; add it to the page's file by hand, commit it, then run: gbrain sync --source ${entry.source_id}` } };
+    }
     next = { ...frontmatter, ...labels };
   }
   const file = (await filesInCheckout(ctx.engine, [entry.page_id])).get(entry.page_id);
@@ -391,7 +421,11 @@ async function prepareWrite(ctx: OperationContext, item: LabelsItem): Promise<Re
         + `so the next sync or re-import would undo it from the file. ${entry.mode === 'clear' ? `Remove ${describeLabels(labels)} from that file's frontmatter`
           : `Add ${describeLabels(labels)} back to that file's frontmatter if it is missing`}, commit it, then run: gbrain sync --source ${entry.source_id}` } };
   }
-  return { revision: snapshot.revision, content: serializePageToMarkdown({ ...snapshot.page, frontmatter: next }, snapshot.tags), labels };
+  const content = serializePageToMarkdown({ ...snapshot.page, frontmatter: next }, snapshot.tags);
+  // GST-2603: a file that holds the page but cannot take the label edit line by line declines here, before its intent line.
+  const refusal = await labelFileRefusal(ctx.engine, snapshot, content, labelEditOf(entry));
+  if (refusal?.reason === 'label_edit_refused') throw refusal.error;
+  return { revision: snapshot.revision, content, labels };
 }
 
 /** The item's ledger line under its deterministic request id (a resumed run replays the same request). */
@@ -423,17 +457,16 @@ function committedOutcome(item: LabelsItem, line: LedgerLine, written: string | 
 
 const writtenRevision = async (engine: BrainEngine, entry: Approved) => (await engine.readPageSnapshot(entry.slug, { sourceId: entry.source_id }))?.revision ?? null;
 
-/** One item's page write after its intent line: the maintenance door on a managed brain, the legacy import under the page lock otherwise. */
+/** The label edit an item makes: a clear removes its recorded keys, a restore sets them back. */
+const labelEditOf = (entry: Approved): LabelEdit => entry.mode === 'clear' ? { set: {}, remove: Object.keys(entry.labels) }
+  : { set: entry.labels as Record<string, string>, remove: [] };
+
+/** One item's page write after its intent line (repair/label-write.ts): the maintenance door on a managed brain, the legacy import under the page lock otherwise. */
 async function writeOne(ctx: OperationContext, item: LabelsItem, ready: Ready, line: LedgerLine, authority: MaintenanceAuthority | null, embed: boolean): Promise<RepairItemOutcome> {
   recordIntent(item, line);
-  let written: string | null;
-  if (authority) {
-    await publishMaintenancePage(ctx.engine, authority, item.entry.slug, ready.content, { expectedRevision: ready.revision, requestId: line.request_id, keepTrust: true });
-    written = await writtenRevision(ctx.engine, item.entry);
-  } else {
-    written = await importAtRevision(ctx.engine, item.entry, ready.revision, ready.content, embed);
-    if (!written) return CHANGED;
-  }
+  const written = await writeLabelPage(ctx, item.entry, { revision: ready.revision, content: ready.content, edit: labelEditOf(item.entry), requestId: line.request_id, embed,
+    preview: 'gbrain repair private-labels' }, authority);
+  if (!written && !authority) return CHANGED;
   return committedOutcome(item, line, written);
 }
 
@@ -489,6 +522,9 @@ export const privateLabelsRepair: RepairHandler = {
     const dependents = found?.counts ?? null;
     const exposed = dependents ? Object.values(dependents).reduce((sum, n) => sum + n, 0) : 0;
     const fileBacked = (await filesInCheckout(engine, window.map(entry => entry.page_id))).size;
+    const owner = await ownerMemberId(engine);
+    const twins = await openTwins(engine, restore ? window : [], owner ? [owner] : [],
+      (source, slugs) => `gbrain repair visibility --source ${source}${slugs.map(slug => ` --slug ${slug}`).join('')}`);
     const warnings = [
       ...(pastWindow ? [`This preview lists one window of ${window.length} item(s); ${pastWindow} more found past it. Apply this window (or decide not to), then preview again for the next one: ${command}`] : []),
       restore ? 'Restoring re-adds each recorded label, so remote callers that are not the brain owner stop reading these pages again.'
@@ -507,6 +543,7 @@ export const privateLabelsRepair: RepairHandler = {
       ...(retried ? [`${retried} listed page(s) were tried by an earlier apply and did not change (the ledger has their intent line and nothing after it); `
         + 'they are listed after every page not tried yet. Each is tried again and, if its page still declines, left unchanged with its reason; '
         + 'such a decline does not count toward the run\'s systemic-failure stop.'] : []),
+      ...openTwinsWarning(twins),
       ...(planned.unreadable ? [`${planned.unreadable} ledger line(s) could not be read and are not planned.`] : []),
       ...(restore && before.removed_after_restore ? [`${before.removed_after_restore} page(s) had their label removed after a restore landed (the page changed since the revision the restore wrote), `
         + 'so they are not listed; re-add the label by hand if that edit was a mistake.'] : []),
@@ -518,7 +555,7 @@ export const privateLabelsRepair: RepairHandler = {
       listing: window.map(entry => ({ item: `${entry.source_id}:${entry.slug}`, class: entry.class,
         detail: entry.mode === 'restore' ? `re-add ${describeLabels(entry.labels)}` : entry.labels.visibility ? 'remove access: private, visibility: private' : 'remove access: private' })),
       details: { counts: { before, after: projected }, window: { size, listed: window.length, pending_past_window: pastWindow, next_preview: command, file_backed: fileBacked, tried_before: retried },
-        ...(dependents ? { dependents } : {}),
+        ...(dependents ? { dependents } : {}), ...(twins.count ? { open_twins: twins } : {}),
         ledger: ledger?.path ?? null, class: selection.class } };
   },
   async apply(ctx, raw, opts): Promise<RepairItemOutcome> {
@@ -578,7 +615,7 @@ export const privateLabelsRepair: RepairHandler = {
         }
         if (!admitted.length) continue;
         const published = await publishMaintenancePages(ctx.engine, authority, admitted.map(({ index, line }) => ({ slug: items[index]!.entry.slug, content: ready[index]!.content,
-          expectedRevision: ready[index]!.revision, requestId: line.request_id, keepTrust: true as const })), { batch: digest(['private-labels-batch-v1', opts.expect ?? opts.runId ?? '', sourceId]) });
+          expectedRevision: ready[index]!.revision, requestId: line.request_id, keepTrust: true as const, labelEdit: labelEditOf(items[index]!.entry) })), { batch: digest(['private-labels-batch-v1', opts.expect ?? opts.runId ?? '', sourceId]) });
         wrote = true;
         for (const [position, { index, line }] of admitted.entries()) {
           const settled = published[position]!;
@@ -622,6 +659,7 @@ export const privateLabelsRepair: RepairHandler = {
     const rows = details.ledger_rows as { intent: number; committed: number } | undefined;
     return [...(counts ? [`  before: ${line(counts.before)}`, `  after (this window applied): ${line(counts.after)}`] : []),
       ...(dependents ? [`  also exposed by this window: ${line(dependents)}`] : []),
+      ...openTwinsLines(details.open_twins as OpenTwins | undefined),
       ...(details.ledger ? [`  ledger: ${String(details.ledger)}${rows ? ` (this run appended ${rows.intent + rows.committed} line(s): ${rows.intent} intent, ${rows.committed} committed)` : ''}`] : [])];
   },
 };

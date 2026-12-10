@@ -36,10 +36,12 @@ import { prepareMemoryMutation } from '../src/core/persistence/memory-prepare.ts
 import { runFactsRelink } from '../src/core/facts/relink.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 import { serializePageToMarkdown } from '../src/core/markdown.ts';
+import { lintContent } from '../src/commands/lint.ts';
 import type { AuthInfo } from '../src/core/ops/contract.ts';
 import { testBackends } from './helpers/test-backends.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { readsUnscopedOnPurpose } from './helpers/reads-unscoped.ts';
 
 const DIMS = 1536;
 function vectorFor(text: string): number[] {
@@ -82,11 +84,33 @@ for (const kind of testBackends()) {
         ...(as.actor !== undefined ? { actor: { header: as.actor } } : {}),
         ...(extra.sessionId ? { sessionId: extra.sessionId } : {}),
         metaHook: (name, ctx) => getBrainHotMemoryMeta(name, ctx),
+        includeMeta: true,
       });
       const text = out.content.map(c => c.text).join('\n');
       let json: Record<string, any> = {};
-      try { json = JSON.parse(text); } catch { /* prose */ }
-      return { isError: out.isError === true, text, json, meta: out._meta, all: text + JSON.stringify(out._meta ?? {}) + JSON.stringify(out.structuredContent ?? {}) };
+      try { json = JSON.parse(out.content[0]?.text ?? ''); } catch { /* prose */ }
+      const stripTermEvidence = (res: ToolResult): Record<string, unknown> => {
+        const copy: Record<string, unknown> = { ...(res as unknown as Record<string, unknown>) };
+        if (copy._meta && typeof copy._meta === 'object') {
+          const metaCopy = { ...(copy._meta as Record<string, unknown>) };
+          if (metaCopy.retrieval && typeof metaCopy.retrieval === 'object') {
+            const retCopy = { ...(metaCopy.retrieval as Record<string, unknown>) };
+            delete retCopy.term_evidence;
+            metaCopy.retrieval = retCopy;
+          }
+          copy._meta = metaCopy;
+        }
+        return copy;
+      };
+      return {
+        isError: out.isError === true,
+        text,
+        json,
+        meta: out._meta,
+        raw: JSON.stringify(out),
+        all: text + JSON.stringify(out._meta ?? {}) + JSON.stringify(out.structuredContent ?? {}),
+        allWithoutTermEvidence: JSON.stringify(stripTermEvidence(out)),
+      };
     }
     const remember = (as: Who, fact: string, extra: Record<string, unknown> = {}) => call(as, 'remember', { fact, provenance: 'qm test', ...extra });
 
@@ -109,6 +133,7 @@ for (const kind of testBackends()) {
       const bob = await register('bob');
       await bindCredential(engine, { kind: 'client', id: bob.id }, { member: 'bob-example' });
       const plain = await register('plain');
+      for (const c of [qm, plain]) await readsUnscopedOnPurpose(engine, c.id, 'client');
       for (const [name, c] of [['qm', qm], ['bob', bob], ['plain', plain]] as const) tokens[name] = (await provider().exchangeClientCredentials(c.id, c.secret)).access_token;
       await linkMember(engine, 'alice-example', 'qm', ALICE_ID);
       await linkMember(engine, 'bob-example', 'qm', BOB_ID);
@@ -125,6 +150,10 @@ for (const kind of testBackends()) {
       const [pageRow] = await engine.executeRaw<{ page_readers: string[]; compiled_truth: string }>('SELECT page_readers, compiled_truth FROM pages WHERE source_id = $1 AND slug = $2', [SRC, 'memory/members/alice-example']);
       expect(pageRow!.page_readers).toEqual(['member:alice-example']);
       expect(pageRow!.compiled_truth).toContain(CANARY.alice);
+      // #9945: the page the first fact creates carries its capture time, so a content lint finds temporal provenance.
+      const created = await engine.readPageSnapshot('memory/members/alice-example', { sourceId: SRC });
+      expect(lintContent(serializePageToMarkdown(created!.page, created!.tags), 'memory/members/alice-example.md').map(i => i.rule)).not.toContain('missing-created');
+      expect(Date.now() - Date.parse(String(created!.page.frontmatter.captured_at))).toBeLessThan(600_000);
       const acme = await engine.executeRaw<{ compiled_truth: string }>('SELECT compiled_truth FROM pages WHERE source_id = $1 AND slug = $2', [SRC, ACME]);
       expect(acme[0]!.compiled_truth).not.toContain(CANARY.alice);
     }, 60_000);
@@ -190,7 +219,24 @@ for (const kind of testBackends()) {
         for (const [op, params] of [['get_page', { slug: 'memory/members/alice-example' }], ['get_page', { slug: ACME }], ['search', { query: CANARY.alice }],
           ['search', { query: 'oolong harbor' }], ['context_pack', { query: 'harbor oolong', entities: [ACME] }], ['whoami', {}]] as const) {
           const out = await call(as, op, params as Record<string, unknown>);
-          expect(out.all).not.toContain(CANARY.alice);
+          if (op === 'search' && params.query === CANARY.alice) {
+            expect(out.allWithoutTermEvidence).not.toContain(CANARY.alice);
+            expect(out.allWithoutTermEvidence.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+            const absent = await call(as, 'search', { query: 'canaryfactabsent' });
+            expect(absent.raw).not.toContain(CANARY.alice);
+            expect(absent.raw.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+            const te = (out.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+            const absentTe = (absent.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+            if (Array.isArray(out.json) && out.json.length === 0) expect(te).toBeUndefined();
+            if (Array.isArray(absent.json) && absent.json.length === 0) expect(absentTe).toBeUndefined();
+            const expectedTe = absentTe === undefined
+              ? undefined
+              : JSON.parse(JSON.stringify(absentTe).replaceAll('canaryfactabsent', CANARY.alice.toLowerCase()));
+            expect(te).toEqual(expectedTe);
+          } else {
+            expect(out.all).not.toContain(CANARY.alice);
+            expect(out.all.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+          }
         }
       }
       expect((await call(who.alice(), 'get_page', { slug: 'memory/members/alice-example' })).all).toContain(CANARY.alice);
@@ -255,7 +301,25 @@ for (const kind of testBackends()) {
         __resetHotMemoryCacheForTests();
         for (const as of [who.bob(), who.bobToken(), who.bare(), who.unbound()]) {
           for (const [op, params] of [['recall', { query: 'harbor' }], ['recall', { entity: ACME }], ['get_page', { slug: 'memory/members/alice-example' }], ['search', { query: CANARY.alice }]] as const) {
-            expect((await call(as, op, params as Record<string, unknown>)).all).not.toContain(CANARY.alice);
+            const out = await call(as, op, params as Record<string, unknown>);
+            if (op === 'search' && params.query === CANARY.alice) {
+              expect(out.allWithoutTermEvidence).not.toContain(CANARY.alice);
+              expect(out.allWithoutTermEvidence.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+              const absent = await call(as, 'search', { query: 'canaryfactabsent' });
+              expect(absent.raw).not.toContain(CANARY.alice);
+              expect(absent.raw.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+              const te = (out.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+              const absentTe = (absent.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+              if (Array.isArray(out.json) && out.json.length === 0) expect(te).toBeUndefined();
+              if (Array.isArray(absent.json) && absent.json.length === 0) expect(absentTe).toBeUndefined();
+              const expectedTe = absentTe === undefined
+                ? undefined
+                : JSON.parse(JSON.stringify(absentTe).replaceAll('canaryfactabsent', CANARY.alice.toLowerCase()));
+              expect(te).toEqual(expectedTe);
+            } else {
+              expect(out.all).not.toContain(CANARY.alice);
+              expect(out.all.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+            }
           }
         }
       });
@@ -337,10 +401,26 @@ for (const kind of testBackends()) {
       expect(await engine.executeRaw('SELECT 1 FROM tags t JOIN pages p ON p.id = t.page_id WHERE p.source_id = $1 AND p.slug = $2', [SRC, 'notes/' + shared])).toHaveLength(0);
     }, 60_000);
 
+    test('Wakeshift watches are kept to the credential, so an attested person never runs one', async () => {
+      const reg = await provider().registerClientManual('c2-watch-' + randomUUID().slice(0, 8), ['client_credentials'], 'read write', [], SRC);
+      const ops = ['watch_write_request', 'list_watches', 'unwatch', 'accept_wakeshift_terms'];
+      await bindCredential(engine, { kind: 'client', id: reg.clientId }, { attestActor: 'qm', attestOps: ['get_page', ...ops] });
+      await readsUnscopedOnPurpose(engine, reg.clientId, 'client');
+      tokens.watch = (await provider().exchangeClientCredentials(reg.clientId, reg.clientSecret!)).access_token;
+      const calls: Array<[string, Record<string, unknown>]> = [['watch_write_request', { request_id: 'req-alice-example' }], ['list_watches', {}], ['unwatch', { job: 1 }], ['accept_wakeshift_terms', { terms_version: 'v1' }]];
+      for (const [op, params] of calls) {
+        const out = await call({ token: 'watch', actor: ALICE_ID }, op, params);
+        expect({ op, isError: out.isError, code: out.json.code ?? out.json.error?.code ?? out.json.error, reason: out.json.reason ?? out.json.error?.reason }).toEqual({ op, isError: true, code: 'actor_not_attested', reason: 'op_not_attested' });
+      }
+      const [row] = await engine.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM wake_subscriptions');
+      expect(row!.n).toBe(0);
+    });
+
     test('agent jobs: Alice\'s job is hers alone, and two people\'s identical submissions never share a job', async () => {
       const reg = await provider().registerClientManual('c2-agent-' + randomUUID().slice(0, 8), ['client_credentials'], 'read write', [], SRC);
       await engine.executeRaw("UPDATE oauth_clients SET scope = 'read write agent', bound_tools = $2, bound_source_id = source_id, federated_read = ARRAY[source_id], delegated_namespace = 'job', delegated_slug_prefixes = NULL, bound_max_concurrent = 5 WHERE client_id = $1", [reg.clientId, ['get_page', 'search']]);
       await bindCredential(engine, { kind: 'client', id: reg.clientId }, { attestActor: 'qm', attestOps: ['get_agent_job', 'get_page', 'submit_agent'] });
+      await readsUnscopedOnPurpose(engine, reg.clientId, 'client');
       tokens.agent = (await provider().exchangeClientCredentials(reg.clientId, reg.clientSecret!)).access_token;
       const as = { alice: { token: 'agent', actor: ALICE_ID }, bob: { token: 'agent', actor: BOB_ID }, bare: { token: 'agent' } };
       const prompt = 'Summarize the harbor ledger notes';

@@ -23,6 +23,12 @@ import type { Server } from 'node:net';
 import type { BrainEngine } from '../core/engine.ts';
 import { loadConfig } from '../core/config.ts';
 import {
+  CONTEXT_PACK_SERVER_BUDGET_MS,
+  REMOTE_CONTEXT_PACK_SERVER_BUDGET_MS,
+  REMOTE_TURN_CONTEXT_SERVER_BUDGET_MS,
+  TURN_CONTEXT_SERVER_BUDGET_MS,
+  isRemotePostgresConfig,
+  isRemotePostgresUrl,
   resolveSocketPathForConfig,
   startResolveIpcServer,
   ensureIpcSecretForConfig,
@@ -34,14 +40,16 @@ import { resolveEntitiesToPointers, logDeliveredReflexPointers } from '../core/c
 import { lexicalArmsEnabled } from '../core/context/reflex.ts';
 import { VOLUNTEER_MAX_PAGES_CAP } from '../core/context/volunteer.ts';
 import { assembleTurnContext, TURN_CONTEXT_DEFAULT_MAX_BYTES, type TurnContextResult } from '../core/context/turn-context.ts';
-import { attachBrief, briefEnabled, BRIEF_MAX_BYTES, recordBriefDelivered, turnBrief, TURN_BRIEF_CUTOFF_MS, withBriefDeadline } from '../core/context/proactive-brief.ts';
+import { attachBrief, briefEnabled, BRIEF_MAX_BYTES, recordBriefDelivered, turnBrief, TURN_BRIEF_CUTOFF_MS, withBriefDeadline, type BriefClock } from '../core/context/proactive-brief.ts';
+
+const turnBriefClock = (now = Date.now()): BriefClock => ({ now, stopAt: now + TURN_BRIEF_CUTOFF_MS });
 import { proactiveEligibility } from '../core/eligibility/registry.ts';
-import { readHotMemorySessionOnly } from '../core/facts/meta-hook.ts';
 import { makeContextPackIpcHandler } from './context-pack-handler.ts';
 import { logBriefDeliveryFireAndForget, logTurnContextDeliveryFireAndForget } from '../core/context/volunteer-events.ts';
 import { persistenceSocketPathForConfig, startPersistenceIpcServer, type PersistenceIpcProvider, type PersistenceIpcBinding } from '../core/persistence/ipc.ts';
 import { residentPersistenceConfig } from '../core/persistence/local-client.ts';
 import { findIpcPathTooLong, ipcPathTooLongMessage } from '../core/context/ipc-path-too-long.ts';
+import { rustOwnerServesPersistence } from '../core/rust-engine/owner-ipc/client.ts';
 
 export interface ResolveIpcBinding {
   /** The bound listener for this serve's own resolve socket, or null while it is not bound (best-effort). */
@@ -56,6 +64,27 @@ export interface ResolveIpcBinding {
 
 const NULL_BINDING: ResolveIpcBinding = { server: null, socketPath: null, close: () => {} };
 
+export function resolveServeIpcBudgets(
+  engine: Pick<BrainEngine, 'kind'> & { connectedDatabaseUrl?: string },
+  cfg?: { engine?: 'postgres' | 'pglite' | 'rust'; database_url?: string } | null,
+): { turnContextBudgetMs: number; contextPackBudgetMs: number } {
+  let remotePg = false;
+  switch (engine.kind) {
+    case 'postgres':
+      // When the serve bound its socket via host cfg, match hook.ts's budget decision on that same cfg
+      // so a mounted remote engine never outlasts a local-host hook's client timeout.
+      remotePg = cfg?.engine ? isRemotePostgresConfig(cfg) : isRemotePostgresUrl(engine.connectedDatabaseUrl ?? cfg?.database_url);
+      break;
+    case 'pglite':
+    case 'rust': break;
+    default: { const unreachable: never = engine.kind; void unreachable; }
+  }
+  return {
+    turnContextBudgetMs: remotePg ? REMOTE_TURN_CONTEXT_SERVER_BUDGET_MS : TURN_CONTEXT_SERVER_BUDGET_MS,
+    contextPackBudgetMs: remotePg ? REMOTE_CONTEXT_PACK_SERVER_BUDGET_MS : CONTEXT_PACK_SERVER_BUDGET_MS,
+  };
+}
+
 /** #6647: a serve that could not bind a resolve socket retries it this often (plus jitter). */
 export const RESOLVE_IPC_REBIND_INTERVAL_MS = 30_000;
 const RESOLVE_IPC_REBIND_JITTER_MS = 5_000;
@@ -69,19 +98,17 @@ function defaultRebindDelayMs(): number {
  * Wave 5 D5 proactive brief (default off): the legacy block is assembled
  * first and stands on its own; when `context.proactive_brief` is on, the
  * brief runs in what is left of a request-start cutoff (its queries stop once
- * it passes), inside a byte reservation taken from the legacy block, and
+ * it passes; `clock` defaults to that cutoff from now), inside a byte reservation taken from the legacy block, and
  * leads the text. Off, this is the legacy assembly exactly. Always assembles
  * against the serve's OWN registered source [CX2-10].
  */
-export async function turnContextWithBrief(engine: BrainEngine, sourceId: string, req: TurnContextRequest): Promise<TurnContextResult> {
-  const clock = { now: Date.now(), stopAt: Date.now() + TURN_BRIEF_CUTOFF_MS };
+export async function turnContextWithBrief(engine: BrainEngine, sourceId: string, req: TurnContextRequest, clock: BriefClock = turnBriefClock()): Promise<TurnContextResult> {
   const briefOn = await briefEnabled(engine);
   const base = await assembleTurnContext(engine, {
     sourceId,
     window: req.window ?? [],
     priorContextText: req.priorContextText,
     sessionId: req.sessionId,
-    sessionOnly: await readHotMemorySessionOnly(engine),
     maxBytes: briefOn ? Math.max(1024, (req.maxBytes ?? TURN_CONTEXT_DEFAULT_MAX_BYTES) - BRIEF_MAX_BYTES - 2) : req.maxBytes,
     // Per-request config read: `gbrain serve` is long-running, and the
     // lexical-arms switch reverts a false-fire regression on the NEXT turn
@@ -145,6 +172,8 @@ export async function bindResolveIpcForServe(
     rememberCallable?: boolean | (() => boolean);
     /** #7599: a lean serve (a read-only stdio serve on Postgres, `readOnlyServeSkipsResidentDuties`) registers no delegated sync, nudge or sweep kind (clients get the polite refusal); PGLite keeps them. #7612: it binds only its read socket, never the source or legacy socket a read-write serve answers delegation on. */
     lean?: boolean;
+    /** Onboarding PR 2: the hook lane this serve answers for. Only 'owner' (a stdio serve bound to no member or to the owner) gets the first-session section; unset (HTTP) gets none. */
+    firstSessionLane?: import('../core/onboard/first-session.ts').FirstSessionLane;
     /** Delay before each re-bind attempt of a socket this serve does not hold; tests inject a short one. */
     rebindDelayMs?: () => number;
   } = {},
@@ -171,7 +200,10 @@ export async function bindResolveIpcForServe(
 
     // The owner socket follows the brain the engine opened, which may be a mount (#5237).
     const owner = residentPersistenceConfig(cfg);
-    if (persistenceProvider && owner?.engine === 'pglite') {
+    // A Rust brain's serve owner publishes the same socket in its store directory (rust-engine/owner-ipc/), but only
+    // once its engine reports persistence_journal: the provider runs SQL, which the Rust engine does not have yet.
+    const rustOwner = (owner?.engine as string | undefined) === 'rust' && rustOwnerServesPersistence(engine.capabilities);
+    if (persistenceProvider && (owner?.engine === 'pglite' || rustOwner)) {
       const persistenceSocket = persistenceSocketPathForConfig(owner);
       if (persistenceSocket && !tooLong(persistenceSocket)) {
         try { persistence = await startPersistenceIpcServer(persistenceSocket, persistenceProvider); }
@@ -240,6 +272,8 @@ export async function bindResolveIpcForServe(
       }
     }
 
+    const { turnContextBudgetMs, contextPackBudgetMs } = resolveServeIpcBudgets(engine, cfg);
+
     const handlers: IpcHandlers = {
       // [CX2-10] Bound-source posture for BOTH kinds: the IPC layer
       // rejects any resolve/turn_context request naming a source other
@@ -279,10 +313,16 @@ export async function bindResolveIpcForServe(
       // context-pack-handler.ts (directly testable against a real engine);
       // the runtime owns entity merge, banking, the since-cursor, and the
       // complete-pack-only monotonic cursor advance.
-      context_pack: makeContextPackIpcHandler(engine, defaultSource),
+      context_pack: makeContextPackIpcHandler(engine, defaultSource, {
+        ...(opts.firstSessionLane ? { firstSessionLane: opts.firstSessionLane } : {}),
+        deadlineMs: contextPackBudgetMs,
+      }),
       ...syncHandlers,
       ...sweepHandlers,
+      // GST-4183 3c-B: the harness policy hook's authoritative answer; a lean (read-only) serve cannot hold budgets.
+      ...(opts.lean ? {} : { policy_hook: async (req: Parameters<NonNullable<IpcHandlers['policy_hook']>>[0]) => (await import('../core/policy/hook-serve.ts')).policyHookOnServe(engine, cfg, req) }),
     };
+    const publisher = opts.lean ? null : (await import('../core/policy/served.ts')).startServedPublisher(engine, { config: cfg });
     const serverOpts: IpcServerOpts = {
       // The IPC resolve path IS the ambient reflex channel. Logging happens
       // at DELIVERY (post-write), not inside the resolver — a block the
@@ -315,6 +355,8 @@ export async function bindResolveIpcForServe(
       onContextPackDelivered: (result, req) => briefDelivered(engine, defaultSource, result, req.sessionId),
       boundSourceId: defaultSource,
       secret: ipcSecret,
+      turnContextBudgetMs,
+      contextPackBudgetMs,
     };
     // #6647: every socket this serve could not bind (its source socket, the
     // legacy socket) is retried on its own unref'd timer through the same
@@ -360,6 +402,7 @@ export async function bindResolveIpcForServe(
         // server.close() unlinks the pathname THIS listener bound; never
         // blind-unlink the path — it may belong to a newer live serve (#4896).
         for (const slot of slots) { try { slot.server?.close(); } catch { /* noop */ } }
+        publisher?.stop();
         persistence?.close();
       },
     };

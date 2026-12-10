@@ -25,8 +25,9 @@ import { resolve } from 'node:path';
 import type { BrainEngine } from '../../core/engine.ts';
 import type { CliDispatchContext } from '../command-table.ts';
 import { loadConfig, isThinClient } from '../../core/config.ts';
+import { resolveCallerPath } from '../../core/caller-path.ts';
 import { getCliOptions } from '../../core/cli-options.ts';
-import { currentCliWriteWait } from '../../core/persistence/write-wait.ts';
+import { currentCliWriteWait, replayWhilePending } from '../../core/persistence/write-wait.ts';
 import { RemoteMcpError } from '../../core/remote-mcp-error.ts';
 import { OperationError, opError } from '../../core/ops/contract.ts';
 import { PAGE_MAX_BYTES } from '../../core/page-size-policy.ts';
@@ -90,7 +91,7 @@ export function pageWriteCaller(connect: () => Promise<BrainEngine>, source: str
         sourceId = (await resolveSourceWithTier(engine, source)).source_id;
       }
       const { handleToolCall } = await import('../../mcp/server.ts');
-      return await handleToolCall(engine, tool, wire, { sourceId, writeWaitMs }) as Record<string, unknown>;
+      return await replayWhilePending(() => handleToolCall(engine!, tool, wire, { sourceId, writeWaitMs }) as Promise<Record<string, unknown>>, writeWaitMs);
     },
     transient: () => false,
     close: async () => { if (engine && opts.teardown !== false) await finishCliTeardown({ engine, drainTimeoutMs: 1000 }); },
@@ -204,7 +205,7 @@ export function parseAppendArgs(args: string[]): AppendArgs {
     if (arg === '--') { if (args[i + 1] !== undefined && out.slug === undefined) out.slug = args[++i]; continue; }
     if (arg === '--help' || arg === '-h') { out.help = true; continue; }
     if (arg === '--json') { out.json = true; continue; }
-    const m = /^(--[a-z-]+)(?:=(.*))?$/.exec(arg);
+    const m = /^(--[a-z-]+)(?:=(.*))?$/s.exec(arg);
     if (m && APPEND_FLAGS[m[1]!]) {
       const key = APPEND_FLAGS[m[1]!]!;
       const value = m[2] ?? args[++i];
@@ -243,8 +244,9 @@ function refuseUploadFlags(parsed: AppendArgs, cap: number, size: string): void 
  */
 async function readAppendInput(parsed: AppendArgs, cap: number): Promise<{ text: string } | { body: UploadBody }> {
   if (parsed.file) {
+    const filePath = resolveCallerPath(parsed.file, process.env, process.cwd());
     let size: number;
-    try { size = statSync(parsed.file).size; } catch (error) {
+    try { size = statSync(filePath).size; } catch (error) {
       throw usageError(`Cannot read ${parsed.file}: ${error instanceof Error ? error.message : String(error)}`, 'Pass --file a readable text file.');
     }
     if (size > PAGE_MAX_BYTES) {
@@ -253,9 +255,9 @@ async function readAppendInput(parsed: AppendArgs, cap: number): Promise<{ text:
     }
     if (size > LOCAL_FRAME_MAX_BYTES) {
       refuseUploadFlags(parsed, cap, `at least ${size} bytes`);
-      return { body: await fileUploadBody(parsed.file) };
+      return { body: await fileUploadBody(filePath) };
     }
-    return { text: decodeTextInput(appendFileIo.readFileSync(parsed.file), parsed.file) };
+    return { text: decodeTextInput(appendFileIo.readFileSync(filePath), parsed.file) };
   }
   if (process.stdin.isTTY) throw usageError('gbrain append needs text: pass --file PATH or pipe it on stdin.', 'Run gbrain append --help for examples.');
   const read = await readStdinPayload('echo "the next message" | gbrain append <slug>');
@@ -371,14 +373,15 @@ export async function runPutFile(op: { name: string; cliHints?: { stdin?: string
   const connect = () => engine ??= opts.connect();
   try {
     if (!path) throw usageError('--file requires a value.', 'Pass --file a readable text file.');
+    const resolvedPath = resolveCallerPath(path, process.env, process.cwd());
     params = opts.parse(op as never, rest);
     let size: number;
-    try { size = statSync(path).size; } catch (error) {
+    try { size = statSync(resolvedPath).size; } catch (error) {
       throw usageError(`Cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`, 'Pass --file a readable text file.');
     }
     const thin = isThinClient(loadConfig());
     if (size <= PAGE_MAX_BYTES) {
-      const content = decodeTextInput(readFileSync(path), path);
+      const content = decodeTextInput(readFileSync(resolvedPath), path);
       if (!thin || toolCallFrameBytes('put_page', { ...params, content }) <= DIRECT_FRAME_MAX_BYTES) {
         args.splice(0, args.length, `--${op.cliHints?.stdin ?? 'content'}=${content}`, ...rest);
         return false;
@@ -390,7 +393,7 @@ export async function runPutFile(op: { name: string; cliHints?: { stdin?: string
     }
     const source = typeof params.source === 'string' ? params.source : typeof params.source_id === 'string' ? params.source_id : null;
     if (!thin) {
-      const streamed = await streamLocalPage(connect, path, String(params.slug), source, params);
+      const streamed = await streamLocalPage(connect, resolvedPath, String(params.slug), source, params);
       if (streamed) {
         const output = opts.format('put_page', streamed, params);
         if (output) await writeStdoutFinal(output);
@@ -405,7 +408,7 @@ export async function runPutFile(op: { name: string; cliHints?: { stdin?: string
       slug: params.slug, mode: typeof params.expected_revision === 'string' ? 'replace' : 'create',
       request_id: typeof params.request_id === 'string' ? params.request_id : (params.request_id = randomUUID()),
       ...(typeof params.expected_revision === 'string' ? { expected_revision: params.expected_revision } : {}),
-    }, await fileUploadBody(path), {
+    }, await fileUploadBody(resolvedPath), {
       transient: caller.transient,
       wait_ms: typeof params.wait_ms === 'number' ? params.wait_ms : Math.min(currentCliWriteWait().waitMs, 30_000),
     });
@@ -456,7 +459,9 @@ async function streamLocalPage(connect: () => Promise<BrainEngine>, path: string
   assertPageRevision(await engine.readPageSnapshot(slug, { sourceId, includeDeleted: true }), engineMutationPrecondition(parseMutationPrecondition(params)));
   const result = await importStreamedMarkdownFile(engine, resolve(path), relativePath, { sourceId, inferFrontmatter: false, content }, stat, policy);
   if (result.status === 'skipped' && result.error) {
-    throw opError(result.refusal?.code === 'invalid_frontmatter' ? 'invalid_frontmatter' : result.refusal?.code === 'visibility_noncanonical' ? 'visibility_not_applied' : 'invalid_params', result.error,
+    if (result.refusal?.code === 'readers_noncanonical') throw (await import('../../core/persistence/readers-request.ts')).readersNoncanonicalRefusal({ slug, source_id: sourceId }, []);
+    if (result.refusal?.code === 'visibility_noncanonical') throw (await import('../../core/persistence/visibility-request.ts')).privateRequestRefusal({ slug, source_id: sourceId }, undefined);
+    throw opError(result.refusal?.code === 'invalid_frontmatter' ? 'invalid_frontmatter' : 'invalid_params', result.error,
       `${path} was not written as ${slug}: fix what the message names (or split the file into smaller pages) and run the command again.`);
   }
   return result;
@@ -493,7 +498,7 @@ export async function normalizedFileHash(path: string): Promise<string | null> {
 }
 
 /** A capture's receipt fields, for capture.ts printReceipt. */
-export interface StreamedCapture { slug: string; status?: string; chunks?: number; content_hash: string }
+export interface StreamedCapture { slug: string; status?: string; chunks?: number; content_hash: string; captured_at: string }
 
 /**
  * `gbrain capture --file` over the page ceiling on the trusted local CLI:
@@ -523,13 +528,14 @@ export async function streamLocalCapture(path: string, input: CaptureUploadInput
   if (!contentHash) throw opError('invalid_params', 'Capture requires nonempty text.', `${path} is empty or whitespace, so nothing was captured.`);
   const { explicitCaptureType, mergeCaptureFrontmatter, slugPrefixForType } = await import('../../core/capture-content.ts');
   const type = explicitCaptureType(headText, input.type) ?? 'note';
-  const slug = input.slug?.toLowerCase() ?? `${slugPrefixForType(type)}/${new Date().toISOString().slice(0, 10)}-${contentHash.slice(0, 8)}`;
+  const capturedAt = new Date().toISOString();
+  const slug = input.slug?.toLowerCase() ?? `${slugPrefixForType(type)}/${capturedAt.slice(0, 10)}-${contentHash.slice(0, 8)}`;
   const merged = mergeCaptureFrontmatter(headText, { type, capturedVia: 'capture-cli',
     ...Object.fromEntries((['who', 'what', 'where', 'kind', 'depth'] as const).filter(key => input[key] !== undefined).map(key => [key, input[key]])) });
   const result = await streamLocalPage(connect, path, slug, input.source ?? null,
     { ...(input.expected_revision ? { expected_revision: input.expected_revision } : {}), ...(input.force ? { force: true } : {}) },
     { head: { skip: lineEnd + 1 - bom, bytes: Buffer.from(merged, 'utf8') }, provenance: { source_kind: null, source_uri: 'cli-file', ingested_via: null } });
-  return result && { slug: result.slug, status: result.status, chunks: result.chunks, content_hash: contentHash };
+  return result && { slug: result.slug, status: result.status, chunks: result.chunks, content_hash: contentHash, captured_at: capturedAt };
 }
 
 /** The capture options an upload of a large capture honors (capture.ts RunOpts). */

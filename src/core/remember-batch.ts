@@ -28,7 +28,7 @@ import { withRefreshFenceBudget } from './persistence/admission-retry.ts';
 
 export const REMEMBER_BATCH_MAX = 20;
 const CLAIM_KEYS: readonly string[] = CLAIM_PARAM_KEYS;
-const ITEM_KEYS = new Set(['fact', 'provenance', 'entity', 'infer_entity', 'kind', 'ttl', 'visibility', 'share', 'content_origin', 'valid_from', 'replaces', ...CLAIM_KEYS]);
+const ITEM_KEYS = new Set(['fact', 'provenance', 'entity', 'infer_entity', 'kind', 'ttl', 'visibility', 'share', 'content_origin', 'valid_from', 'replaces', 'facet', ...CLAIM_KEYS]);
 /** #7432: every per-item field but the claim, `replaces` and the typed claim keys is also a top-level default (an item's own value wins); `source_id` is top-level only. */
 const SHARED_KEYS = [...ITEM_KEYS].filter(key => key !== 'fact' && key !== 'replaces' && !CLAIM_KEYS.includes(key)).concat('source_id');
 
@@ -110,6 +110,8 @@ export async function runRememberBatch(ctx: OperationContext, p: Record<string, 
         ...(out?.id !== undefined ? { id: out.id } : {}),
         ...(out?.entity_slug !== undefined ? { entity_slug: out.entity_slug } : {}),
         ...(out?.page !== undefined ? { page: out.page } : {}), ...(out?.visibility !== undefined ? { visibility: out.visibility } : {}),
+        // GST-2446: where the item landed (a page file, or the database alone and why), as the single form reports it.
+        ...(out?.persistence !== undefined ? { persistence: out.persistence } : {}), ...(out?.write_through !== undefined ? { write_through: out.write_through } : {}),
         ...(out?.superseded_fact_id !== undefined ? { superseded_fact_id: out.superseded_fact_id } : {}), ...claimColumns(out),
         ...(Array.isArray(out?.warnings) && out.warnings.length ? { warnings: out.warnings } : {}),
         ...(out?.valid_until ? { valid_until: out.valid_until } : {}),

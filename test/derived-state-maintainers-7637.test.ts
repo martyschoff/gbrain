@@ -34,7 +34,7 @@ const BYPASS = `gbrain_maint_bypass_7637_${suffix}`;
 const UNREADABLE = /writer_coordinator_required: writer state is unreadable to this database role/;
 const ROLLBACK = 'maintainer-probe-rollback';
 /** The tables the maintainers read or write besides the one being written. */
-const MAINTAINER_TABLES = ['page_retrievals', 'extract_atoms_page_state', 'page_projection_jobs', 'trust_policy_state', 'timeline_entries', 'pages', 'sources'];
+const MAINTAINER_TABLES = ['page_retrievals', 'extract_atoms_page_state', 'page_projection_jobs', 'trust_policy_state', 'timeline_entries', 'pages', 'sources', 'guest_sources'];
 
 beforeAll(async () => {
   configureGateway({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536, env: {} });
@@ -161,7 +161,7 @@ describe('owner behaviour is unchanged', () => {
 /** The SQL between the maintainer recipe markers in docs/ENGINES.md, for `role`. */
 function docsRecipe(role: string): string {
   // test-reads-source-ok[structural]: the operator recipe is applied verbatim, so the documented policies are the tested ones.
-  const doc = readFileSync(new URL('../docs/ENGINES.md', import.meta.url), 'utf8');
+  const doc = readFileSync(new URL('../docs/reference/engines-internals.md', import.meta.url), 'utf8');
   const block = /<!-- gbrain:maintainer-rls-recipe:begin[^>]*-->\s*```sql\n([\s\S]*?)```\s*<!-- gbrain:maintainer-rls-recipe:end -->/.exec(doc);
   if (!block) throw new Error('docs/ENGINES.md has no maintainer-rls-recipe block');
   return block[1]!.replaceAll('<writer-role>', role);

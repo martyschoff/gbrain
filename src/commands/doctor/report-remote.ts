@@ -13,7 +13,7 @@ import type { BrainEngine } from '../../core/engine.ts';
 import { LATEST_VERSION } from '../../core/migrate.ts';
 import { loadConfig } from '../../core/config.ts';
 import { loadCompletedMigrations } from '../../core/preferences.ts';
-import { indexCompletedEntries, isFreshInstallStamp, migrationLedgerSummary, trailingPartialCount } from '../../core/migration-ledger.ts';
+import { hostWorkOwedForVersion, hostWorkOwedMessage, indexCompletedEntries, isFreshInstallStamp, migrationLedgerSummary, trailingPartialCount } from '../../core/migration-ledger.ts';
 import { VERSION } from '../../version.ts';
 import { pendingFreshInstallCheck } from './checks/pending-fresh-install.ts';
 import { compareVersions } from '../migrations/index.ts';
@@ -66,7 +66,10 @@ import {
   multiSourceDriftNotVerified,
 } from './schema-pack-checks.ts';
 import { managedPersistenceEnabled } from '../../core/persistence/ownership.ts';
-import { brainScorePlanFix, checkError } from './check-fix.ts';
+import { checkSynopsisTierCoverage } from './checks/synopsis-coverage.ts';
+import { embeddingsDisabled } from '../../core/embedding-disabled.ts';
+import { formatDoctorBrainScoreCheck } from './brain-score.ts';
+import { checkError } from './check-fix.ts';
 import type { RenderContext } from '../../core/agent-output.ts';
 
 // Same alias the local doctor keeps for its own freshness checks; the alias
@@ -204,13 +207,7 @@ export async function doctorReportRemote(
   // 3. Brain score (#4592: same scope as the connection count above)
   try {
     const health = await engine.getHealth({ sourceIds: opts.sourceIds });
-    const score = health.brain_score ?? 0;
-    checks.push({
-      name: 'brain_score',
-      status: score >= 70 ? 'ok' : score >= 50 ? 'warn' : 'fail',
-      message: `Brain score ${score}/100`,
-      ...(score >= 70 ? {} : { fix: brainScorePlanFix() }),
-    });
+    checks.push(formatDoctorBrainScoreCheck(health, await embeddingsDisabled(engine), { breakdown: false }));
   } catch (e) {
     checks.push(checkError('brain_score', 'compute', e));
   }
@@ -233,10 +230,12 @@ export async function doctorReportRemote(
     const completedVersions = Array.from(byVersion.entries()).filter(([, s]) => s.ran).map(([v]) => v);
     // A trailing retry marker makes the version pending (same rule as the local doctor and get_health).
     const history = indexCompletedEntries(completed);
+    const owed = [...history.keys()].filter(v => compareVersions(v, VERSION) <= 0 && hostWorkOwedForVersion(v, history)).sort(compareVersions);
     const stuck = Array.from(byVersion.entries())
       .filter(([v, s]) => {
         if (!s.partial || s.complete) return false;
         if (history.get(v)?.at(-1)?.status === 'retry') return false;
+        if (owed.includes(v)) return false;
         const supersededBy = completedVersions.find(cv => compareVersions(cv, v) >= 0);
         return supersededBy === undefined;
       })
@@ -273,6 +272,8 @@ export async function doctorReportRemote(
       const setup = pendingFreshInstallCheck();
       if (setup) checks.push(setup);
     }
+    if (owed.length > 0) checks.push({ name: 'minions_migration', status: 'warn', message: `On the brain host: ${hostWorkOwedMessage(owed)}`,
+      details: { code: 'migration_host_work_owed', wedged_host_work: owed } });
   } catch {
     // Best-effort. A broken JSONL on the brain server should not stop the
     // remote doctor.
@@ -296,13 +297,10 @@ export async function doctorReportRemote(
   // doctor's check at the same name. Runs server-side; the result is
   // returned to the thin-client over MCP.
   try {
-    const { findMisroutedPages } = await import('../../core/multi-source-drift.ts');
+    const { findMisroutedPages, loadMultiSourceDriftSources } = await import('../../core/multi-source-drift.ts');
     // Source isolation: a scoped caller's roster (and the sample slugs the
     // walk returns) stays inside its grant; unscoped = brain-wide.
-    const sources = await engine.executeRaw<{ id: string; local_path: string | null }>(
-      `SELECT id, local_path FROM sources ${opts.sourceIds ? 'WHERE id = ANY($1::text[])' : ''}`,
-      opts.sourceIds ? [opts.sourceIds] : undefined,
-    );
+    const sources = await loadMultiSourceDriftSources(engine, opts.sourceIds);
     const nonDefaultWithPath = sources.filter(s => s.id !== 'default' && s.local_path);
     if (sources.length > 1 && nonDefaultWithPath.length > 0) {
       const result = await findMisroutedPages(
@@ -427,7 +425,7 @@ export async function doctorReportRemote(
   //   - grade_confidence_drift: judge self-reported confidence vs actual accuracy (CDX-11 mitigation)
   //   - voice_gate_health: voice gate failure rate over the last 7 days
   checks.push(await checkAbandonedThreads(engine, { sourceIds: opts.sourceIds }));
-  checks.push(await checkCalibrationFreshness(engine, { sourceIds: opts.sourceIds }));
+  checks.push(await checkCalibrationFreshness(engine, { sourceIds: opts.sourceIds, remote: opts.remote !== false }));
   checks.push(await checkGradeConfidenceDrift(engine, { sourceIds: opts.sourceIds }));
   checks.push(await checkVoiceGateHealth(engine, { sourceIds: opts.sourceIds }));
 
@@ -436,6 +434,7 @@ export async function doctorReportRemote(
   //   - contextual_retrieval_mode IS NULL (mode never evaluated)
   //   - synopsis-failures audit JSONL entries from the last 7 days
   checks.push(await checkContextualRetrievalCoverage(engine, { sourceIds: opts.sourceIds }));
+  checks.push(await checkSynopsisTierCoverage(engine, { sourceIds: opts.sourceIds }));
   checks.push(await checkProjectionReadiness(engine, {
     sourceIds: opts.sourceIds,
     excludePrivate: await resolveExcludePrivatePages(engine, opts.remote),

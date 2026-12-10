@@ -22,6 +22,7 @@ import { spawnSync } from 'node:child_process';
 import type { BrainEngine } from '../engine.ts';
 import type { EngineConfig } from '../types.ts';
 import { configDir, loadConfigFileOnly, saveConfig, type GBrainConfig } from '../config.ts';
+import { noBrainError } from '../engine-connect.ts';
 import { liveServeOwner } from '../exclusive-fix.ts';
 import { opError, type OperationError } from '../ops/contract.ts';
 import { acquireKernelLockOnly, inspectLockHolder, PgliteBusyError, peekLock, releaseLock, type LockHandle } from '../pglite-lock.ts';
@@ -397,10 +398,7 @@ interface PlanInputs {
 
 function sourceConfig(opts: RunOptions): GBrainConfig {
   const config = opts.config ?? loadConfigFileOnly();
-  if (!config) {
-    throw opError('no_brain', 'No brain is configured on this machine.', 'Run `gbrain init --pglite --no-embedding` first.',
-      { fix: { argv: ['gbrain', 'init', '--pglite', '--no-embedding'], consent: [], actor: 'agent', requires_exclusive: false, why: 'Creates a local PGLite brain.' } });
-  }
+  if (!config) throw noBrainError();
   return config;
 }
 
@@ -858,6 +856,8 @@ async function stepCopy(run: Run): Promise<void> {
     await run.deps.reenableTriggers(run.main!, disabled, { runId: run.m.runId });
     run.m.tables = run.m.tables.map(t => ({ ...t, disabledTriggers: false }));
   }
+  // GST-3032: copied owner_only_marks rows carry no held flag (a catalog comment); set it before verify reads the target.
+  await run.main!.ownerOnlyMarkTriggers({ ensure: true });
   run.m.timings = { ...run.m.timings, copy_ms: (run.m.timings.copy_ms ?? 0) + Date.now() - started };
   save(run);
   await boundary(run, 'copied');

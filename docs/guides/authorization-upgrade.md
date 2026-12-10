@@ -71,10 +71,13 @@ Generic background submission requires a durable authenticated principal.
 Stdio agents should use the local CLI or a dedicated authorized operation.
 Local application maintenance retains its existing job and budget restrictions.
 
-`gbrain remote ping` submits an `autopilot-cycle` job, which the host refuses
-with the generic-job denial. Run maintenance on the brain host, or use dedicated authorized operations such as `sync_brain` and
-`connector_sync`. `gbrain remote doctor` remains available with its required
-scope.
+`gbrain remote ping` performs a read-only `whoami` connectivity probe (falling
+back to authenticated `tools/list` when `whoami` is hidden on the grant's
+surface), so it succeeds on read-only grants and repo-less brains. Pass
+`gbrain remote ping --sync` or `gbrain jobs submit sync` (admin scope on an
+active git-backed filesystem source) to enqueue a host sync job, or use
+`connector_sync` for connector sources. `gbrain remote doctor` remains
+available with its required scope.
 
 Execution rechecks the original authorization against current principal and
 source policy. Revocation, narrowed permissions, incompatible bindings,
@@ -113,8 +116,7 @@ no tools; only an absent trusted-local binding uses the default registry.
 
    For a linked source checkout, update that checkout to the chosen release
    through its normal Git workflow, then run `bun install --ignore-scripts`.
-   Do not use `gbrain upgrade --swap-only` for this source/package cutover: its
-   underlying Bun installation can still run postinstall. Plain `gbrain upgrade`,
+   Do not use `gbrain upgrade --swap-only` for this source/package cutover. Plain `gbrain upgrade`,
    `gbrain post-upgrade`, and `gbrain apply-migrations --yes` can run pending
    setup phases that start autopilot or perform other maintenance.
 

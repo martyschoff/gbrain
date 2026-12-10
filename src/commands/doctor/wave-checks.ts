@@ -80,6 +80,13 @@ export const WAVE_CHECKS: readonly WaveCheckSpec[] = [
     run: async (engine, scope) => { const { derivedVisibilityCheck } = await import('./checks/derived-visibility.ts'); return perSource(scope, id => derivedVisibilityCheck(engine, id)); },
   },
   {
+    id: 'privacy_label_ignored', resolution: 'operator', registration: 'wave',
+    count: d => Number(d.pages ?? 0),
+    impact: 'Some pages carry an access or confidentiality value gbrain does not read as private, so the label does not hide them from remote callers or keep them out of git',
+    instruction: 'List the pages with `gbrain list --where <key>=<value> --json` on the brain host and add `visibility: private` to each page that should stay private; gbrain rewrites no label itself.',
+    run: async (engine, scope) => (await import('./checks/privacy-label-ignored.ts')).privacyLabelIgnoredCheck(engine, scope.sourceIds),
+  },
+  {
     id: 'safe_index_pending', resolution: 'repair', registration: 'wave',
     count: d => Number(d.pages_pending ?? 0),
     impact: 'Some pages are below the safe-chunk index version and are withheld from remote search',
@@ -253,6 +260,20 @@ export const WAVE_CHECKS: readonly WaveCheckSpec[] = [
     run: async engine => (await import('./checks/dream-breaker.ts')).dreamPaidLoopCheck(engine),
   },
   {
+    id: 'dream_write_deferred', resolution: 'operator', registration: 'wave',
+    count: d => (d.items ?? []).filter((item: { replays: number; bound: number }) => item.replays >= item.bound).length,
+    impact: 'A dream phase write is still pending after its replay bound, so the phase submits nothing more for that source',
+    instruction: 'Read the receipt with the `gbrain write-request` command doctor prints; if the writer is stuck, `gbrain sources writer status --source <id> --json` names why.',
+    run: async (engine, scope) => (await import('./checks/dream-write-deferred.ts')).dreamWriteDeferredCheck(engine, scope.sourceIds),
+  },
+  {
+    id: 'embedding_restamp_stalled', resolution: 'operator', registration: 'wave',
+    count: d => (d.last ? 1 : 0),
+    impact: 'The free embedding signature restamp keeps failing, so current vectors still read as another model\'s space',
+    instruction: 'Fix the error doctor prints, then run `gbrain dream --phase embed` once.',
+    run: async engine => (await import('./checks/embedding-restamp.ts')).embeddingRestampStalledCheck(engine),
+  },
+  {
     id: 'writer_version', resolution: 'operator', registration: 'wave',
     impact: 'A writer older than this release admitted or published a recent write',
     instruction: 'Run `gbrain upgrade` on each host doctor names (by host UUID), then restart its gbrain processes; an older writer may still delete database-only timeline rows.',
@@ -327,8 +348,8 @@ export const WAVE_CHECKS: readonly WaveCheckSpec[] = [
   {
     id: 'atom_provenance_drift', resolution: 'repair', registration: 'doctor.ts',
     hostOnly: 'Retiring stale atoms is a host-side, explicit-only repair.',
-    count: d => Number(d.drifted ?? 0),
-    impact: 'Some atoms reference a source page that is gone or was edited, and still surface in search with a quote no current page contains',
+    count: d => Number(d.retirable ?? d.drifted ?? 0),
+    impact: 'Some atoms reference a source page that is gone, or was edited and extracted again, and still surface in search with a quote no current page contains',
     run: async engine => (await import('./checks/extraction-sync.ts')).computeAtomProvenanceDriftCheck(engine),
   },
   {
@@ -381,6 +402,13 @@ export const WAVE_CHECKS: readonly WaveCheckSpec[] = [
     run: async (engine, scope) => (await import('./checks/unwithdrawn-facts.ts')).unwithdrawnFactsCheck(engine, scope.sourceIds),
   },
   {
+    id: 'purged_page_facts', resolution: 'repair', registration: 'wave',
+    hostOnly: 'Retiring facts left by purged pages is a host-side, explicit-only repair.',
+    count: d => Number(d.evidenced ?? 0) + Number(d.ambiguous ?? 0),
+    impact: 'Some facts extracted from pages that were purged are still active, and recall still returns them',
+    run: async (engine, scope) => (await import('./checks/purged-page-facts.ts')).purgedPageFactsCheck(engine, scope.sourceIds),
+  },
+  {
     id: 'conversation_label_facts', resolution: 'repair', registration: 'wave',
     hostOnly: 'Retiring label-misattributed conversation facts is a host-side, explicit-only repair.',
     count: d => Number(d.evidenced ?? 0),
@@ -428,6 +456,14 @@ export const WAVE_CHECKS: readonly WaveCheckSpec[] = [
     count: d => Number(d.drifted ?? 0),
     impact: 'Some closed commitment loops still have an active commitment fact, so recall keeps the finished promise',
     run: async (engine, scope) => (await import('./checks/loop-facts.ts')).loopFactsDriftCheck(engine, scope.sourceIds),
+  },
+  {
+    id: 'people_promotions_pending', resolution: 'operator', registration: 'wave',
+    hostOnly: 'People candidates and promote receipts are for the brain owner on the host only.',
+    count: d => Number(d.pending ?? 0),
+    impact: 'Some people promotes stopped before they finished and hold their candidate until finished or released',
+    instruction: 'On the brain host, finish each with the `gbrain people promote <candidate> --expect <digest>` command doctor prints, or release it with `gbrain people undo <receipt>` (docs/guides/people-from-chats.md#unsettled-promotes).',
+    run: async (engine, scope) => (await import('./checks/people-promotions.ts')).peoplePromotionsPendingCheck(engine, scope.sourceIds),
   },
   {
     id: 'ontology_facts_fenced', resolution: 'repair', registration: 'wave',

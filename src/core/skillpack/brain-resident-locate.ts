@@ -21,12 +21,14 @@ import { parseMarkdown, coerceFrontmatterString } from '../markdown.ts';
 import { loadAllSources } from '../sources-load.ts';
 import { loadSkillpackManifest } from './manifest-v1.ts';
 import { loadState, findEntry } from './state.ts';
-import { MAX_SKILL_MD_BYTES } from '../skill-catalog.ts';
+import { MAX_SKILL_MD_BYTES, loadConfinedHardeningDocs } from '../skill-catalog.ts';
+import { parseSkillFrontmatter } from '../skill-frontmatter.ts';
 import type { Action } from '../agent-output.ts';
 import type { BrainEngine } from '../engine.ts';
 import { opError, type OperationContext } from '../operations.ts';
 import { sourceScopeOpts } from '../operations.ts';
 import { hostFix, readFix } from '../ops/op-fix.ts';
+import { relativeEscapesRoot } from '../path-confine.ts';
 
 export interface ResidentPackSkill {
   /** Skill name, as get_skill takes it. Never `slug`: page slugs and skill
@@ -253,7 +255,7 @@ export async function getResidentSkillDetail(
       `Pack ${manifest.name} lists skill ${name}, but its SKILL.md is missing on the brain host. Tell the user the pack is incomplete so its maintainer can add the file.`);
   }
   const rel = relative(realRoot, realFile);
-  if (rel.startsWith('..') || resolve(realRoot, rel) !== realFile) {
+  if (relativeEscapesRoot(rel) || resolve(realRoot, rel) !== realFile) { // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- rel comes from relative() of two realpaths; resolve only re-joins it to confirm containment, no file is opened here
     throw opError('storage_error', 'Skill path escaped the pack root.',
       `Skill ${name} in source ${sourceId} resolves outside its pack root (a symlink or '..'), so it was refused. Do not retry; tell the user so the pack's maintainer replaces it with a regular file inside the pack.`);
   }
@@ -267,12 +269,15 @@ export async function getResidentSkillDetail(
       `Skill ${name}'s SKILL.md in source ${sourceId} is larger than the ${MAX_SKILL_MD_BYTES}-byte limit and cannot be served. Tell the user so the pack's maintainer can shorten it.`);
   }
 
-  const body = readFileSync(realFile, 'utf-8');
+  const rawBody = readFileSync(realFile, 'utf-8');
+  const rawBytes = Buffer.byteLength(rawBody, 'utf8');
+  const parsed = parseSkillFrontmatter(rawBody);
+  const { appendedBody } = loadConfinedHardeningDocs(ctx, name, realFile, parsed?.hardening_docs, MAX_SKILL_MD_BYTES - rawBytes, MAX_SKILL_MD_BYTES);
   return {
     source_id: sourceId,
     pack_name: manifest.name,
     name,
     description: readSkillDescription(packRoot, skillDir),
-    body,
+    body: rawBody + appendedBody,
   };
 }

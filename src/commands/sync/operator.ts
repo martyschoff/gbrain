@@ -68,7 +68,9 @@ dirty counts only paths sync would otherwise admit.
 
 Every status names last_commit (the commit sync applied through) and live (the
 process holding the drain lease, a serve pass included, with its heartbeat and
-progress; null when nothing holds it).
+progress; null when nothing holds it), and automatic_sync: enabled is false
+when the source is excluded from automatic sync (config.syncEnabled=false), so
+only an explicit sync runs it; its fix previews turning it back on.
 
 Holds are bounded: holds_summary counts every hold by code, by state
 (needs_human | actionable | held) and by fault_code (the failure a
@@ -204,10 +206,23 @@ export async function runSyncStatus(engine: BrainEngine, args: string[]): Promis
   const ctx = cliRenderContext();
   // #6696 (A4): the capacity picture rides every status read (unthrottled), from the 60 s snapshot.
   // #6803 C4: one bounded wait per status read, shared with its notices; a slow snapshot reads unknown for this call only.
-  const { capacitySnapshotWithin, capacityNotices, CAPACITY_READ_WAIT_MS } = await import('../../core/persistence/capacity-snapshot.ts');
-  const { renderNotice } = await import('../../core/agent-output.ts');
-  const snapshot = await capacitySnapshotWithin(engine, Date.now() + CAPACITY_READ_WAIT_MS);
-  const notices = (await capacityNotices(engine, { throttle: false, snapshot })).map(notice => renderNotice(notice, ctx));
+  const [{ capacitySnapshotWithin, capacityNotices, peekCachedCapacitySnapshot, pausedOnlyCapacitySnapshot, CAPACITY_LOW_NOTICE_CODE, CAPACITY_READ_WAIT_MS }, { mutedNoticeCodes }, { fileSharedCapacityCache }, { renderNotice }] = await Promise.all([
+    import('../../core/persistence/capacity-snapshot.ts'),
+    import('../../core/notice-ledger.ts'),
+    import('../../cli/capacity-shared-cache.ts'),
+    import('../../core/agent-output.ts'),
+  ]);
+  const now = Date.now();
+  const muted = mutedNoticeCodes();
+  const lowMuted = muted.has(CAPACITY_LOW_NOTICE_CODE);
+  const freshCached = lowMuted ? peekCachedCapacitySnapshot(engine, now, { sharedCache: fileSharedCapacityCache }) : null;
+  const noticeSnapshot = lowMuted
+    ? (freshCached ?? await pausedOnlyCapacitySnapshot(engine, now, now + CAPACITY_READ_WAIT_MS))
+    : await capacitySnapshotWithin(engine, now + CAPACITY_READ_WAIT_MS, now, { sharedCache: fileSharedCapacityCache });
+  const snapshot = lowMuted && !freshCached
+    ? { ...noticeSnapshot, status: 'unknown' as const, low: [] }
+    : noticeSnapshot;
+  const notices = (await capacityNotices(engine, { throttle: false, snapshot: noticeSnapshot, muted })).map(notice => renderNotice(notice, ctx));
   // #6858 ask 6: commit→searchable / commit→embedded latency over 24 h (null for a source with no managed binding).
   const { readSyncFreshness, formatSyncFreshness } = await import('../../core/persistence/sync-freshness.ts');
   const [freshness = null] = await readSyncFreshness(engine, { sourceIds: [sourceId] }).catch(() => []);
@@ -219,6 +234,7 @@ export async function runSyncStatus(engine: BrainEngine, args: string[]): Promis
   const rendered = { ...shown,
     git_push_holds: status.git_push_holds.map(hold => ({ ...hold, fix: renderAction(hold.fix, ctx) })),
     fence_holds: status.fence_holds.map(hold => ({ ...hold, fix: renderAction(hold.fix, ctx) })), next: status.next ? renderAction(status.next, ctx) : null,
+    automatic_sync: status.automatic_sync.fix ? { ...status.automatic_sync, fix: renderAction(status.automatic_sync.fix, ctx) } : status.automatic_sync,
     checkpoint_blockers_read: read(status.checkpoint_blockers_read), cursors_read: read(status.cursors_read), terminal_failures_read: read(status.terminal_failures_read),
     landing_read: read(status.landing_read), landing: status.landing?.status === 'ok' ? { ...status.landing, pages: status.landing.pages.map(page => ({ ...page, fix: page.fix ? renderAction(page.fix, ctx) : null })) } : status.landing,
     capacity: { status: snapshot.status, pause_pct: snapshot.pause_pct, low: snapshot.low, paused: snapshot.paused }, freshness, notifier, ...(notices.length ? { notices } : {}),
@@ -233,6 +249,7 @@ export async function runSyncStatus(engine: BrainEngine, args: string[]): Promis
   // #7243: the applied-through commit, the job doing the work, and what the newest pass pinned against what a stamp backs.
   console.log(`  last synced commit: ${status.last_commit?.slice(0, 8) ?? 'none yet'}`);
   console.log(`  last converged: ${status.last_sync_at ?? 'never'}; last committed write: ${status.last_committed_at ?? 'none yet'}${status.last_committed_at && (!status.last_sync_at || status.last_committed_at > status.last_sync_at) ? ' (still importing since it last converged)' : ''}`);
+  if (!status.automatic_sync.enabled) console.log(`  automatic sync: OFF. ${status.automatic_sync.why} To turn it on: ${status.automatic_sync.fix?.argv?.join(' ')}`);
   const live = status.live;
   console.log(`  live: ${live ? `${live.kind}${live.job_id !== null ? ` job #${live.job_id}` : live.id ? ` ${live.id}` : ''}${live.pid ? ` (PID ${live.pid})` : ''} holds the drain lease since ${live.started_at ?? '?'}`
     + `${live.progress ? `, ${live.progress.committed} page(s) committed since` : ''}${live.stalled ? ', STALLED (no commit or save for the stall window)' : ''}` : 'nothing holds the drain lease'}`);
@@ -249,6 +266,10 @@ export async function runSyncStatus(engine: BrainEngine, args: string[]): Promis
     const codes = Object.entries(listing.summary.by_code.counts).map(([code, n]) => `${code} ${n}`).join(', ');
     console.log(`    ... ${listing.matched - listing.rows.length} more not listed here (${codes}${listing.summary.by_code.other ? `, other ${listing.summary.by_code.other}` : ''}); `
       + `${listing.paging?.next_command ? listing.paging.next_command.join(' ') : `gbrain sync status --source ${sourceId} --detail --json`} lists them`);
+  }
+  if (status.held_deletes) console.log(`    deletions held (${status.held_deletes.code}) NEEDS HUMAN: ${status.held_deletes.human_reason}`);
+  for (const review of status.identity_reviews ?? []) {
+    console.log(`    ${review.contact_slug}: identity review${review.needs_human ? ` NEEDS HUMAN: ${review.human_reason} Next: ${review.fix.argv!.join(' ')}` : ` (decided: ${review.human_reason})`}`);
   }
   const superseded = status.last_error?.superseded;
   if (status.last_error) console.log(`    ${status.last_error.path ?? ''}: ${status.last_error.code}${superseded ? ` (superseded: ${SUPERSEDED_TEXT[superseded.by ?? 'commit']} at ${superseded.at}, after this error${superseded.age_seconds !== undefined ? `, recorded ${Math.round(superseded.age_seconds / 60)} min ago` : ''})` : ` safe: ${status.last_error.safe_actions.join(',')}${status.last_error.needs_human ? ` NEEDS HUMAN: ${status.last_error.human_reason}` : ''}`}`);
@@ -281,11 +302,11 @@ export async function runSyncStatus(engine: BrainEngine, args: string[]): Promis
 }
 
 /** #6712 PR 2 (L5): the one headline per state; the reason names why. */
-export function syncStatusHeadline(status: Pick<SyncStatus, 'source_id' | 'state' | 'reason' | 'cursor' | 'run_id' | 'holds' | 'live_job_id'>): string {
+export function syncStatusHeadline(status: Pick<SyncStatus, 'source_id' | 'state' | 'reason' | 'cursor' | 'run_id' | 'holds' | 'live_job_id'> & Partial<Pick<SyncStatus, 'carried'>>): string {
   const c = status.cursor;
   switch (status.reason) {
     case 'nothing_pending': return `Source ${status.source_id} is synced${c?.done ? ` (last run ${status.run_id?.slice(0, 8) ?? '?'} finished at ${c.index}/${c.total})` : ''}.`;
-    case 'held_by_design': return `Source ${status.source_id} is synced; ${status.holds.length} file(s) stay held by design.`;
+    case 'held_by_design': return `Source ${status.source_id} is synced; ${status.holds.length} file(s) stay held by design${(status.carried ?? []).map(carried => `; ${carried.count} ${carried.class} (${carried.class === 'mirror_keep_deleted' ? 'deleted pages the user kept deleted although this read-only mirror\'s upstream edited their files' : 'database-only pages this read-only mirror keeps'}, e.g. ${carried.sample[0]}; list: ${carried.list.join(' ')})`).join('')}.`;
     case 'held_needs_human': return `Source ${status.source_id} is synced except ${status.holds.length} held file(s), some waiting on a person (see NEEDS HUMAN below); the rest keeps syncing.`;
     case 'live_job': return `Source ${status.source_id} is resumable: sync job #${status.live_job_id} is draining it.`;
     case 'cursor_unfinished': return `Source ${status.source_id} is resumable: run ${status.run_id?.slice(0, 8) ?? '?'} stands at ${c?.index ?? '?'}/${c?.total ?? '?'}; the next sync resumes it.`;
@@ -299,12 +320,14 @@ export function syncStatusHeadline(status: Pick<SyncStatus, 'source_id' | 'state
     case 'recovery_blocked': return `Source ${status.source_id} is blocked: a write's recovery record found changed bytes on disk.`;
     case 'pass_unfinished': return `Source ${status.source_id} is resumable: the newest sync pass did not finish; the next sync continues it.`;
     case 'pass_interrupted': return `Source ${status.source_id} is resumable: the newest sync pass stopped before it ended and no process owns it (killed, crashed or stopped by an unrecorded error); the next sync continues it.`;
-    case 'pass_abandoned': return `Source ${status.source_id} is blocked: its sync passes keep stopping before they end; another plain sync will not change that (report what doctor shows).`;
+    case 'pass_terminated': return `Source ${status.source_id} is resumable: a termination signal (SIGTERM or SIGHUP) stopped the newest sync pass, which recorded its stop; the next sync continues it.`;
+    case 'pass_abandoned': return `Source ${status.source_id} is blocked: its sync passes keep stopping before they end (killed, stopped by a signal or by a recurring transient stop); another plain sync will not change that (report what doctor shows).`;
     case 'not_converged': return `Source ${status.source_id} is resumable: the newest sync pass ran out of rounds before every path settled.`;
     case 'settle_mismatch': return `Source ${status.source_id} is resumable: a path keeps settling without reading settled; three passes in a row hold it.`;
     case 'deletes_withheld': return `Source ${status.source_id} is blocked: sync withheld a mass delete; the rest of the source is synced.`;
     case 'selection_scoped': return `Source ${status.source_id} is synced at a narrower selection; the plain sync runs the configured one.`;
     case 'admission_paused': return `Source ${status.source_id} is resumable: sync.admission pauses what sync admits.`;
+    case 'commits_waiting': return `Source ${status.source_id} is resumable: its checkout has commits past the last synced commit; the next sync imports them.`;
     case 'writeback_failed': return `Source ${status.source_id} is blocked: the Git effect of a file sync rewrote failed and is parked; the checkout lags the brain.`;
   }
 }

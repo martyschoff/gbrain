@@ -37,7 +37,11 @@ response: a repair PR whose body says `Fixes #<issue>`.
   a user, fail-fast) neither fails nor clears anything, in master-red and
   nightly-red alike. A run whose only failures are aggregators of cancelled
   jobs changes no state. A cancelled job whose annotation says it exceeded its
-  timeout is a timed-out failure.
+  timeout is a timed-out failure. A cancelled scheduled run still opens or
+  updates its `nightly-red` incident for every job that failed or timed out
+  before the cancel (a race-hunt shard past its limit cancels the whole run).
+  If that update also cancels a previously failing job, its unresolved failure
+  stays on the incident until a later scheduled run executes and passes it.
 - **Missing or malformed JSON block:** the state is rebuilt from the actions API
   by folding from the last green run before the newest red one. The body says
   so. If the API cannot be read, the watch fails and writes nothing.
@@ -103,15 +107,17 @@ and uploads the `ci-manifest` artifact: a versioned JSON file
 (`gbrain-ci-manifest/v1`) bound to the workflow, event, SHA, run id and run
 attempt. It lists every failing test identity (lane, file, test, arm) and, per
 file, how many tests executed, failed and were skipped. It is `complete` only
-when every lane's receipts are valid (no killed shard, truncated report, older
-attempt, or lane that executed nothing without a declared skip row).
+when every lane's receipts are valid (no killed shard, truncated report, receipt
+from a later attempt than the manifest's own, or lane that executed nothing without a declared skip row).
 
 nightly-watch also reads the failing jobs' annotations. A manifest or annotation
 that cannot be read, or a manifest from another SHA or attempt, is incomplete
 evidence. It is reported, never read as zero failures, and never clears a
 failure, closes an issue or grants an exemption. After a partial re-run
-("re-run failed jobs") the manifest is incomplete. Wait for the next push run,
-or replay E2E files as above.
+("re-run failed jobs") the manifest takes each job at its newest attempt, so it
+still covers every file, and marks each file whose newest receipt came from the
+re-run as `rerun`. Such a run never clears a failure: nightly-watch reports it
+as incomplete evidence. Wait for the next push run, or replay E2E files as above.
 
 ## CI health report
 
