@@ -37,8 +37,7 @@ import type { OperationContext } from '../ops/contract.ts';
 import { OperationError } from '../ops/contract.ts';
 import { digest } from '../persistence/digest.ts';
 import { readJournalLimits, journalLimitKey } from '../persistence/limits.ts';
-import { isTerminal, principalKey } from '../persistence/model.ts';
-import { getWriteRequest } from '../persistence/journal.ts';
+import { isTerminal, principalKey, type RequestState } from '../persistence/model.ts';
 import { initializeLocalPersistence, requestPrincipalForContext } from '../persistence/page-mutations.ts';
 import { lookupEmbeddingPrice, estimateCostFromChars } from '../embedding-pricing.ts';
 import { shellQuote, type Action } from '../agent-output.ts';
@@ -52,8 +51,10 @@ import { classifyItemFailure, ItemRun, type ItemFailure } from '../item-failure.
 import type { ProgressReporter } from '../progress.ts';
 import type { GenerationsSelection } from '../generations/repair.ts';
 import type { PrivateLabelsLedger } from './private-labels.ts';
+import type { OpenFactsRequest } from './open-facts.ts';
+import type { ReadersRequest } from './readers.ts';
 
-export const REPAIR_KINDS = ['timeline', 'visibility', 'safe-chunks', 'contextual-mode', 'connector-checkpoints', 'request-indexes', 'connector-fences', 'take-supersession', 'accepted-takes', 'orphan-bindings', 'embedding-effects', 'attribution-backfill', 'planner-stats', 'google-file-modes', 'stale-atoms', 'atoms-restore', 'atom-fence-rows', 'extractor-facts', 'unwithdrawn-facts', 'conversation-labels', 'captured-facts', 'agent-session-facts', 'redacted-facts', 'loop-facts', 'ontology-facts', 'facts-rehome', 'consolidate-ties', 'duplicate-facts', 'orphan-children', 'failed-writes', 'split-facts', 'frontmatter', 'fences', 'slug-conflicts', 'timeline-comments', 'timeline-order', 'contact-rows', 'managed-sync-orphans', 'content-receipt-root', 'frontmatter-keys', 'file-drift', 'stuck-recovery', 'ghost-pages', 'origin-twins', 'receipt-compaction', 'aliases', 'rename-identity', 'overwritten-edits', 'legacy-twins', 'missing-tables', 'url-clone-fences', 'segmented-mirror', 'segmented-tiling', 'uncommitted-deletions', 'generations', 'lost-fence-rows', 'fact-claim-dates', 'provenance', 'secret-spans', 'rows-behind', 'access', 'private-labels'] as const;
+export const REPAIR_KINDS = ['timeline', 'visibility', 'safe-chunks', 'contextual-mode', 'connector-checkpoints', 'request-indexes', 'connector-fences', 'take-supersession', 'accepted-takes', 'orphan-bindings', 'embedding-effects', 'attribution-backfill', 'planner-stats', 'google-file-modes', 'stale-atoms', 'atoms-restore', 'atom-fence-rows', 'extractor-facts', 'unwithdrawn-facts', 'purged-page-facts', 'purged-change-reasons', 'conversation-labels', 'captured-facts', 'agent-session-facts', 'redacted-facts', 'loop-facts', 'ontology-facts', 'facts-rehome', 'consolidate-ties', 'duplicate-facts', 'orphan-children', 'failed-writes', 'split-facts', 'frontmatter', 'fences', 'slug-conflicts', 'timeline-comments', 'timeline-order', 'contact-rows', 'managed-sync-orphans', 'content-receipt-root', 'frontmatter-keys', 'file-drift', 'stuck-recovery', 'ghost-pages', 'origin-twins', 'moved-pages', 'receipt-compaction', 'aliases', 'rename-identity', 'slug-spelling', 'overwritten-edits', 'legacy-twins', 'missing-tables', 'url-clone-fences', 'segmented-mirror', 'segmented-tiling', 'uncommitted-deletions', 'generations', 'lost-fence-rows', 'fact-claim-dates', 'provenance', 'secret-spans', 'rows-behind', 'facts-home', 'access', 'private-labels', 'open-facts', 'prune-noisy-mentions'] as const;
 export type RepairKind = typeof REPAIR_KINDS[number];
 
 export interface RepairScope { brain_id: string; source_ids: string[] }
@@ -98,6 +99,8 @@ export interface RepairPlan {
   llm?: { usd: number | null; cap_remaining_usd: number | null };
   /** Discovery kinds: when the scan the plan read last finished (`fresh_at`) and whether it is still partial. */
   scan?: { fresh_at: string | null; partial: boolean };
+  /** GST-2843: a windowed dry run whose selection holds more than this window: false, so its result is not complete. Applies ignore it. */
+  complete?: boolean;
   /**
    * The items whose write re-embeds, when the kind knows which do (GBRA-443: private-labels re-embeds only a page stored
    * under per-chunk synopsis); the cost counts the pending ones among them. Default: every pending item, none under embeds: false.
@@ -147,7 +150,13 @@ export interface RepairPlanOptions { apply: boolean; expect?: string; includeAmb
   /** `agent-session-facts` (#8064): operator evidence, sessions whose cwd is under a prefix (`--cwd`) or named (`--session`), and the note's agent (`--principal`). */
   cwdPrefixes?: string[]; sessions?: string[]; principal?: string;
   /** `private-labels`: the undo ledger the CLI keeps (its path, lines for --class restore, and the append). */
-  privateLabelsLedger?: PrivateLabelsLedger }
+  privateLabelsLedger?: PrivateLabelsLedger;
+  /** `open-facts` (#8194): the selection the CLI parsed and its undo ledger. */
+  openFacts?: OpenFactsRequest;
+  /** `visibility` (GST-2476): set the named pages' readers (`--readers`, `--allow-without-owner`, `--slugs-file`; repair/readers.ts). */
+  readers?: ReadersRequest;
+  /** `prune-noisy-mentions` (GST-5451): rows deleted per short batch transaction (`--batch-size`, default 10,000). */
+  batchSize?: number }
 
 export interface RepairHandler {
   kind: RepairKind;
@@ -165,7 +174,7 @@ export interface RepairHandler {
    * cap), so the kind caps its own reservation at it. `deadline` (epoch ms) is when the run stops starting work; a
    * kind bounds its own provider calls by it. `noLlm` and `expect` repeat the run's options.
    */
-  apply(ctx: OperationContext, item: RepairItem, opts?: { embed: boolean; runId?: string; llmAllowanceUsd?: number; deadline?: number; noLlm?: boolean; expect?: string }): Promise<boolean | RepairItemOutcome>;
+  apply(ctx: OperationContext, item: RepairItem, opts?: { embed: boolean; runId?: string; llmAllowanceUsd?: number; deadline?: number; noLlm?: boolean; expect?: string; stop?: AbortSignal }): Promise<boolean | RepairItemOutcome>;
   /**
    * GBRA-443: apply a run of consecutive items at once (at most the run's admission window, each page once), so their writes
    * are admitted together and published in groups instead of one admission and wait per item. One settlement per item, in
@@ -206,16 +215,18 @@ export interface RepairItemOutcome { applied: boolean; outcome: string; reason?:
  * every item-scoped failure the same way (`classifyItemFailure`); these codes are a subset of that, and the only
  * failures an apply bound to `--expect` continues past.
  * `page_body_segmented`: the item's page stores its body in segments and the kind rewrites the whole body as one string.
+ * `label_edit_refused` (GST-2603): a label-only repair's page file holds the page but cannot take the label edit line by line.
  */
-export const REPAIR_ITEM_FAILURE_CODES: ReadonlySet<string> = new Set(['invalid_params', 'source_changed', 'page_body_segmented']);
+export const REPAIR_ITEM_FAILURE_CODES: ReadonlySet<string> = new Set(['invalid_params', 'source_changed', 'page_body_segmented', 'label_edit_refused']);
 
 /**
  * GBRA-443: the item failures that are the page's own state declining the write (its file differs from the database or is
- * gone, or its body is stored in segments), never a fault of the run: nothing was written, and the next preview lists the
- * item again with its state. A preview-bound apply whose only failures are these is complete (`gbrain repair` exits 0)
- * and counts them in `declined`.
+ * gone, its body is stored in segments, or, GST-2603, its file cannot take a label edit line by line), never a fault of the
+ * run: nothing was written, and the next preview lists the item again with its state. A preview-bound apply whose only
+ * failures are these is complete (`gbrain repair` exits 0) and counts them in `declined`. A `label_edit_refused` page is
+ * never counted by the run's systemic-failure breaker: it is that page's own file.
  */
-export const REPAIR_DECLINE_CODES: ReadonlySet<string> = new Set(['source_changed', 'page_body_segmented']);
+export const REPAIR_DECLINE_CODES: ReadonlySet<string> = new Set(['source_changed', 'page_body_segmented', 'label_edit_refused']);
 
 /** GBRA-443: one item's result inside an `applyBatch`: what `apply` returned, or what it threw. */
 export type RepairSettlement = { value: boolean | RepairItemOutcome } | { error: unknown };
@@ -319,7 +330,7 @@ export async function capacity(ctx: OperationContext) {
     return ([['lifetime_ids', `${scope}LifetimeIds`], ['terminal_bytes', `${scope}TerminalBytes`]] as const).map(([resource, setting]) => ({
       scope: key, resource, used: Number(row?.[resource] ?? 0), limit: limits[setting], stop_at: Math.floor(limits[setting] * STOP_RATIO),
       config_key: journalLimitKey(setting),
-    }));
+    })).filter(row => Number.isFinite(row.limit));
   });
 }
 
@@ -329,24 +340,63 @@ function embeddingUsd(chars: number, model: string | undefined): number | null {
   return price.kind === 'known' ? estimateCostFromChars(chars, price.pricePerMTok) : null;
 }
 
+export interface RepairRequestIdOptions {
+  /**
+   * Advance to a fresh deterministic attempt id when an earlier attempt
+   * already `committed`. Used by content-hash-keyed repairs (such as `fences`,
+   * #11105) where the same `before:after` hash pair can legally be repaired
+   * again with changed intent fields (`expected_revision`, `ownerEpoch`,
+   * `noEmbed`, or receipt metadata), which would otherwise trip
+   * `idempotency_conflict`. Revision-bound repairs and idempotent creates keep
+   * the default (`false`) so a rerun after a crash replays the committed write.
+   */
+  advanceOnCommitted?: boolean;
+}
+
+const REPAIR_REQUEST_PROBE_BATCH = 16;
+
+function repairAttemptId(
+  kind: RepairKind,
+  item: Pick<RepairItem, 'source_id' | 'slug'> & { cursor?: RepairCursor },
+  revision: string,
+  attempt: number,
+): string {
+  const h = digest(item.cursor ? ['repair-request-v2', kind, item.source_id, item.slug, revision, item.cursor.phase, item.cursor.id, attempt]
+    : ['repair-request-v1', kind, item.source_id, item.slug, revision, attempt]);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
 /**
  * Deterministic per-item request id: a rerun after a crash replays the same
- * admission (and waits for it if still pending). An attempt that ended in a
- * terminal failure is not replayed forever; the next attempt gets a new id.
- * An item's cursor is part of the id, so two items that write the same page at
- * the same revision (two facts of one page) never share one: the second item
- * of a run is admitted while the first is still pending, and reusing the
- * first's id for a different write is refused as idempotency_conflict.
+ * admission while it is pending (or committed by default), and advances to a
+ * new attempt id after a terminal failure (`failed`, `conflict`, `cancelled`),
+ * or after `committed` when `opts.advanceOnCommitted` is true (#11105).
+ * Probes attempt ids in lightweight `(request_id, state)` batches without
+ * loading receipt `intent` payloads, preserving first-missing-or-reusable
+ * attempt order. An item's cursor is part of the id, so two items that write
+ * the same page at the same revision (two facts of one page) never share one.
  */
-export async function repairRequestId(ctx: OperationContext, kind: RepairKind, item: Pick<RepairItem, 'source_id' | 'slug'> & { cursor?: RepairCursor }, revision: string): Promise<string> {
+export async function repairRequestId(
+  ctx: OperationContext,
+  kind: RepairKind,
+  item: Pick<RepairItem, 'source_id' | 'slug'> & { cursor?: RepairCursor },
+  revision: string,
+  opts?: RepairRequestIdOptions,
+): Promise<string> {
   await initializeLocalPersistence(ctx);
   const principal = await requestPrincipalForContext(ctx);
-  for (let attempt = 0; ; attempt++) {
-    const h = digest(item.cursor ? ['repair-request-v2', kind, item.source_id, item.slug, revision, item.cursor.phase, item.cursor.id, attempt]
-      : ['repair-request-v1', kind, item.source_id, item.slug, revision, attempt]);
-    const id = `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
-    const prior = await getWriteRequest(ctx.engine, principal, id);
-    if (!prior || !isTerminal(prior) || prior.state === 'committed') return id;
+  const advanceOnCommitted = opts?.advanceOnCommitted === true;
+  for (let base = 0; ; base += REPAIR_REQUEST_PROBE_BATCH) {
+    const ids = Array.from({ length: REPAIR_REQUEST_PROBE_BATCH }, (_, offset) => repairAttemptId(kind, item, revision, base + offset));
+    const rows = await ctx.engine.executeRaw<{ request_id: string; state: RequestState }>(
+      'SELECT request_id::text AS request_id, state FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=ANY($3::uuid[])',
+      [principal.kind, principal.id, ids],
+    );
+    const stateById = new Map(rows.map(row => [row.request_id, row.state]));
+    for (const id of ids) {
+      const state = stateById.get(id);
+      if (!state || !isTerminal({ state }) || (!advanceOnCommitted && state === 'committed')) return id;
+    }
   }
 }
 
@@ -372,7 +422,7 @@ export async function runRepair(ctx: OperationContext, handler: RepairHandler, s
     prefer?: 'file' | 'database'; requests?: string[]; allDrifted?: boolean; driftClass?: string; since?: string; held?: boolean; side?: string; state?: string;
     provenance?: string; cursor?: string; progress?: ProgressReporter;
     keep?: 'prior' | 'disk' | 'withdrawn'; requestId?: string; olderThan?: string; includeFailures?: boolean; force?: boolean; from?: string; close?: boolean; afterPage?: number; generations?: GenerationsSelection; day?: string; rules?: string[];
-    cwdPrefixes?: string[]; sessions?: string[]; principal?: string; privateLabelsLedger?: PrivateLabelsLedger;
+    cwdPrefixes?: string[]; sessions?: string[]; principal?: string; privateLabelsLedger?: PrivateLabelsLedger; readers?: ReadersRequest; openFacts?: OpenFactsRequest; batchSize?: number;
     spec?: Pick<RepairKindSpec, 'explicit_only' | 'consent' | 'spends'>; maxLlmUsd?: number; deadline?: number; now?: () => number;
     /** GBRA-133: the CLI's termination signal; the apply stops before the next item with a result instead of dying mid-run. */
     stop?: AbortSignal;
@@ -406,7 +456,8 @@ async function runRepairScoped(ctx: OperationContext, handler: RepairHandler, sc
     ...(opts.limit !== undefined ? { limit: opts.limit } : {}), ...(opts.generations ? { generations: opts.generations } : {}),
     ...(opts.day ? { day: opts.day } : {}), ...(opts.rules?.length ? { rules: opts.rules } : {}),
     ...(opts.cwdPrefixes?.length ? { cwdPrefixes: opts.cwdPrefixes } : {}), ...(opts.sessions?.length ? { sessions: opts.sessions } : {}), ...(opts.principal ? { principal: opts.principal } : {}),
-    ...(opts.privateLabelsLedger ? { privateLabelsLedger: opts.privateLabelsLedger } : {}) };
+    ...(opts.privateLabelsLedger ? { privateLabelsLedger: opts.privateLabelsLedger } : {}), ...(opts.readers ? { readers: opts.readers } : {}),
+    ...(opts.openFacts ? { openFacts: opts.openFacts } : {}), ...(opts.batchSize !== undefined ? { batchSize: opts.batchSize } : {}) };
   const plan = await handler.plan(ctx.engine, scope, resumed, planOpts);
   const pending = opts.limit !== undefined ? plan.items.slice(0, opts.limit) : plan.items;
   const counters = await capacity(ctx);
@@ -457,7 +508,7 @@ async function runRepairScoped(ctx: OperationContext, handler: RepairHandler, sc
     if (plan.listing) result.listing = plan.listing;
     if (plan.preview_hash) result.preview_hash = plan.preview_hash;
     if (plan.details) result.details = plan.details;
-    result.complete = pending.length === plan.items.length;
+    result.complete = pending.length === plan.items.length && plan.complete !== false;
     return finish();
   }
   // A resumed run keeps its id, so work it authorized is replayed, not authorized twice.
@@ -583,7 +634,7 @@ async function runRepairScoped(ctx: OperationContext, handler: RepairHandler, sc
       const applied = prefetched ? await ('error' in prefetched ? Promise.reject(prefetched.error) : prefetched.value)
         : await step(() => handler.apply({ ...ctx, sourceId: item.source_id, ...(unresolved.length ? { writeWaitMs: 0 } : {}) }, item, { embed: opts.embed === true, runId,
           ...(llm && opts.maxLlmUsd !== undefined ? { llmAllowanceUsd: opts.maxLlmUsd - llmSpent } : {}),
-          ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}), ...(opts.noLlm ? { noLlm: true } : {}), ...(opts.expect ? { expect: opts.expect } : {}) }));
+          ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}), ...(opts.noLlm ? { noLlm: true } : {}), ...(opts.expect ? { expect: opts.expect } : {}), ...(opts.stop ? { stop: opts.stop } : {}) }));
       if (llm && typeof applied === 'object' && applied.llm_usd) {
         llmSpent += applied.llm_usd;
         result.cost = { ...result.cost, llm_usd: llmSpent, llm_cap_remaining_usd: llmLeft(llmSpent) };
@@ -652,7 +703,7 @@ async function runRepairScoped(ctx: OperationContext, handler: RepairHandler, sc
           + `Pages of its batch after it that were already published are counted in this result. Fix this page, then rerun \`${result.apply_command}\`.`),
           fix: readFix(`Previews ${handler.kind} again (read-only) to show this page's current state.`, { argv: ['gbrain', 'repair', handler.kind, ...(opts.sourceFlag ? ['--source', opts.sourceFlag] : []), '--json'] }) });
       }
-      const carried = item.retried === true && error instanceof OperationError && REPAIR_DECLINE_CODES.has(error.code);
+      const carried = error instanceof OperationError && (error.code === 'label_edit_refused' || item.retried === true && REPAIR_DECLINE_CODES.has(error.code));
       const { failure, systemic: stop } = carried ? { failure: { ...classifyItemFailure(error), key: `${item.source_id}:${item.slug}` }, systemic: null }
         : items.record(`${item.source_id}:${item.slug}`, error);
       if (stop) {

@@ -29,7 +29,7 @@ import { markdownItem, pageIdentityHash, pagePreimage, preimageIdentity, readPag
 export const CHRONICLE_EVENT_KIND = 'chronicle_event';
 export const CHRONICLE_RETIRED_BY = 'life-chronicle';
 /** Ineligibility reasons that retire a depth page's events with no model call (chronicle/ledger.ts RETIRE_REASONS). */
-export const CHRONICLE_INELIGIBLE_REASONS = ['not_chronicle_shaped', 'dream_generated', 'too_short'] as const;
+export const CHRONICLE_INELIGIBLE_REASONS = ['not_chronicle_shaped', 'dream_generated', 'too_short', 'retired_page'] as const;
 
 /** The judged depth page; publication re-checks every field. */
 export interface ChronicleDepthPin {
@@ -41,7 +41,7 @@ export interface ChronicleDepthPin {
   visibility: Visibility;
 }
 
-export async function pinDepth(engine: Pick<BrainEngine, 'executeRaw'>, snapshot: PageSnapshot): Promise<ChronicleDepthPin> {
+export async function pinDepth(engine: Pick<BrainEngine, 'executeRaw' | 'isFolderRestricted'>, snapshot: PageSnapshot): Promise<ChronicleDepthPin> {
   return {
     slug: snapshot.page.slug, pageId: Number(snapshot.page.id), revision: snapshot.revision,
     contentHash: String(snapshot.page.content_hash ?? ''), incarnation: snapshot.sourceIncarnation,

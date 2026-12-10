@@ -19,6 +19,7 @@ import type { BrainEngine, TakeHit, Take } from '../engine.ts';
 import type { TrustTier } from '../trust/tier.ts';
 import { EXTERNAL_DATA_RULE, needsDataEnvelope, trustAttributes } from '../eligibility/labels.ts';
 import { hybridSearch } from '../search/hybrid.ts';
+import { withLiteralQueryOperators } from '../search/query-operators.ts';
 import { INTERNAL_BREADTH_SEARCH_OPTS } from '../search/internal-breadth.ts';
 import { resolveHardExcludes } from '../search/source-boost.ts';
 import { boundedProjectedPrefix } from '../page-window/document.ts';
@@ -30,7 +31,7 @@ import { filterPagesToWindow, type TemporalWindow } from './temporal-window.ts';
 import { pageContentDate } from './temporal-context.ts';
 import { sanitizeQueryForPrompt } from '../search/expansion.ts';
 import { evidenceTitle } from '../search/evidence-date.ts';
-import { fenceTranscriptText, neutralizeToolCalls, quoteLabel } from '../search/transcript-quote.ts';
+import { fenceTranscriptText, neutralizeToolCalls, quoteLabel, type OperatorMeetingSet } from '../search/transcript-quote.ts';
 import { ensureWellFormed } from '../text-safe.ts';
 import { CJK_SLUG_CHARS } from '../cjk.ts';
 import type { IntentAsk } from '../search/decide-retrieval.ts';
@@ -66,6 +67,8 @@ export interface ThinkGatherResult {
   takes: TakeHit[];
   /** Graph nodes — slugs reachable from anchor within graphDepth. Empty when no anchor. */
   graphSlugs: string[];
+  /** GBRA-498: each graph node with its own source (a federated walk crosses sources), for room marks; the anchor first. */
+  graphRefs?: Array<{ slug: string; sourceId: string }>;
   /** Pages the search found that the window dropped as dated outside it: not evidence, but still who the question is about (GST-731). */
   outsideWindowSlugs: string[];
   /**
@@ -177,14 +180,14 @@ export async function runGather(
   // sized for breadth (default 40) could collapse to 1-6 pages and starve
   // synthesis. Precision trimming is the synth prompt's job here.
   const pagesPromise = (window ? Promise.all([
-    hybridSearch(engine, opts.question, {
+    hybridSearch(engine, opts.question, withLiteralQueryOperators({
       limit: Math.min(gatherLimit * 4, 200),
       expansion: false,
       ...INTERNAL_BREADTH_SEARCH_OPTS,
       ...pageScope,
       decide,
       onMeta,
-    }),
+    })),
     engine.listPages({
       ...(window.startMs !== null ? { effective_after: new Date(window.startMs).toISOString() } : {}),
       ...(window.endMs !== null ? { effective_before: new Date(window.endMs).toISOString() } : {}),
@@ -205,14 +208,14 @@ export async function runGather(
     windowDiagnostic = { dropped: filtered.droppedOutOfWindow, undatedKept: filtered.undatedKept };
     outsideWindowSlugs = filtered.dropped.map(page => page.slug);
     return filtered.kept.slice(0, gatherLimit);
-  }) : hybridSearch(engine, opts.question, {
+  }) : hybridSearch(engine, opts.question, withLiteralQueryOperators({
     limit: gatherLimit,
     expansion: false,
     ...INTERNAL_BREADTH_SEARCH_OPTS,
     ...pageScope,
     decide,
     onMeta,
-  })).catch((e) => {
+  }))).catch((e) => {
     warnings.push('GATHER_HYBRID_FAILED');
     process.stderr.write(`[think.gather] hybrid stream failed: ${(e as Error).message}\n`);
     return [] as SearchResult[];
@@ -243,6 +246,7 @@ export async function runGather(
     : Promise.resolve([] as TakeHit[]);
 
   // Stream 4: graph walk (anchor only).
+  const graphRefs: Array<{ slug: string; sourceId: string }> = [];
   const graphPromise: Promise<string[]> = opts.anchor
     ? engine.traversePaths(opts.anchor, { depth: graphDepth, direction: 'both', ...pageScope })
         .then(paths => {
@@ -250,6 +254,7 @@ export async function runGather(
           for (const p of paths) {
             slugs.add(p.from_slug);
             slugs.add(p.to_slug);
+            graphRefs.push({ slug: p.from_slug, sourceId: p.from_source_id }, { slug: p.to_slug, sourceId: p.to_source_id });
           }
           return Array.from(slugs);
         })
@@ -318,6 +323,7 @@ export async function runGather(
     pages: pages.slice(0, gatherLimit),
     takes: fusedTakes,
     graphSlugs,
+    graphRefs: opts.anchor ? [{ slug: opts.anchor, sourceId: anchorPage?.source_id ?? opts.sourceId ?? 'default' }, ...graphRefs] : graphRefs,
     outsideWindowSlugs,
     warnings,
     diagnostics: {
@@ -661,7 +667,7 @@ export function renderPagesBlockDetailed(
   pages: SearchResult[],
   excerptLen = 600,
   query = '',
-  opts: { verbatim?: boolean | ((p: SearchResult) => boolean); verbatimLen?: number; timeZone?: string; titles?: boolean } = {},
+  opts: { verbatim?: boolean | ((p: SearchResult) => boolean); verbatimLen?: number; timeZone?: string; titles?: boolean; operatorMeetings?: OperatorMeetingSet } = {},
 ): { text: string; truncated: boolean } {
   let truncated = false;
   const text = pages.map((p, idx) => {
@@ -679,7 +685,8 @@ export function renderPagesBlockDetailed(
     const slugIdentity = slug.split('/').pop()?.replace(/[-_]/g, ' ') ?? '';
     const raw = String(page.chunk_text ?? page.compiled_truth ?? page.snippet ?? '');
     // #8042: a chat page's text is quoted (tool calls summarized before the excerpt, the rendered text fenced).
-    const quote = quoteLabel({ ...p, chunk_text: raw });
+    // GST-4961: a meeting verified as the operator's own notes (`operatorMeetings`) is not a chat page.
+    const quote = quoteLabel({ ...p, chunk_text: raw }, false, opts.operatorMeetings);
     const content = quote === null ? raw : neutralizeToolCalls(raw);
     const quoted = (text: string) => (quote === null ? text : fenceTranscriptText(text, quote));
     const flag = (p.injection_suspected ? `${INJECTION_SUSPECTED_LINE}\n` : '')
@@ -720,20 +727,20 @@ function graphEvidenceLine(p: SearchResult): string {
 
 export function takesHitToTakeForPrompt(h: TakeHit | Take): {
   page_slug: string; row_num: number; claim: string; kind: string;
-  holder: string; weight: number; source?: string | null; since_date?: string | null; trust_tier?: TrustTier; origin?: string;
+  holder: string; weight: number; source: string | null; since_date: string | null; until_date: string | null; trust_tier?: TrustTier; origin?: string;
 } {
-  // TakeHit + Take share the slug/claim/kind/holder/weight surface.
-  const t = h as Take & TakeHit;
+  // TakeHit + Take share the slug/claim/kind/holder/weight/source/validity-window surface.
   const lt = h as { trust_tier?: TrustTier; origin?: string };
   return {
-    page_slug: t.page_slug,
-    row_num: t.row_num,
-    claim: t.claim,
-    kind: t.kind,
-    holder: t.holder,
-    weight: t.weight,
-    source: 'source' in t ? (t as Take).source : null,
-    since_date: 'since_date' in t ? (t as Take).since_date : null,
+    page_slug: h.page_slug,
+    row_num: h.row_num,
+    claim: h.claim,
+    kind: h.kind,
+    holder: h.holder,
+    weight: h.weight,
+    source: h.source,
+    since_date: h.since_date,
+    until_date: h.until_date,
     ...(lt.trust_tier ? { trust_tier: lt.trust_tier, origin: lt.origin } : {}),
   };
 }

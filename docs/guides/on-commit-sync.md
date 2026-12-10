@@ -77,6 +77,7 @@ satisfied and nobody re-recorded meanwhile; anything left gets one more run.
 Residents also scan the markers every 15 seconds, so a request that lands while
 a sync is finishing is still served.
 
+- Bare `gbrain sync` (or `gbrain sync --json`) while live autopilot or a live managed Postgres resident notifier is active checks freshness, records a wanted marker and queues a single-flight sync job if behind, and exits immediately instead of blocking (pass `--foreground` to force an inline run).
 - gbrain sync trigger --source <id> [--json] records the request and answers
   queued (a job was queued; stdout keeps job_id=N), coalesced (a job for the
   source is already waiting or running), nudged (a running gbrain serve on
@@ -95,6 +96,7 @@ a sync is finishing is still served.
 |---|---|
 | sync.on_commit (config, default false) | Watch commits on this brain's sources |
 | sync.on_commit.sources (config) | Comma-separated source ids never watched for commits |
+| `gbrain sources set-sync <id> off` | The source is not watched for commits and owes no retry; a sync trigger or webhook still runs it once (a failed run waits for a new request instead of retrying), and `set-sync <id> on` restores the watch |
 | GBRAIN_NOTIFIER=0 | No notifier in this process |
 | GBRAIN_NOTIFIER_DETECTION=poll | Never use file watches |
 | GBRAIN_NOTIFIER_POLL_MS | HEAD poll interval (default 3000) |
@@ -171,6 +173,17 @@ sync status names the last error and the trace file
 (<gbrain home>/notifier/<source>.jsonl, local callers only). Run
 gbrain sync --source <id> --no-pull to see the error in the foreground, fix it,
 and the notifier resumes on its next retry.
+
+The retries keep running every five minutes with sync.on_commit off (a run a
+recorded request started is finished on the retry tier, even after the request
+itself is settled) and across a resident restart or a change of lease owner,
+which reads the attempt count the previous owner recorded. The short budget a
+resident gives its first run applies only to a source with no failed attempts,
+so a retry after a run that advanced nothing gets the full sync budget.
+Turning sync.on_commit off, excluding the source with
+sync.on_commit.sources, or turning sync off for the source
+(`gbrain sources set-sync <id> off`) still ends a retry that a HEAD move
+started: the source goes idle.
 
 A run that committed pages counts as progress even before the source's last
 synced commit moves. When the last error is drain_holder_stalled, another

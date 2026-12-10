@@ -13,8 +13,11 @@ import { quarantineFilterFragment } from '../../../core/quarantine.ts';
 import { entityTypePredicateSql, resolveEntityTypes } from '../../../core/schema-pack/entity-types.ts';
 import { MIN_ENTITY_PAGES_FOR_COVERAGE } from '../../../core/types.ts';
 import type { Check } from '../../doctor.ts';
-import { connectedEngine, type DoctorContext, type DoctorEntry, doctorHealth } from '../context.ts';
-import { agentFix, brainScorePlanFix, checkError } from '../check-fix.ts';
+import { connectedEngine, type DoctorContext, type DoctorEntry, doctorHealth, doctorSourceIds } from '../context.ts';
+import { embeddingsDisabled } from '../../../core/embedding-disabled.ts';
+import { formatDoctorBrainScoreCheck } from '../brain-score.ts';
+import { agentFix, checkError } from '../check-fix.ts';
+import { priorityRunNames } from '../priority.ts';
 import { ORPHAN_FULL_SCAN_KEY, countLivePages, estimateOrphanRatio, orphanFullScanMaxPages, type OrphanEstimate } from './orphan-estimate.ts';
 
 async function runGraphCoverage(ctx: DoctorContext): Promise<Check[]> {
@@ -121,27 +124,7 @@ async function runGraphCoverage(ctx: DoctorContext): Promise<Check[]> {
       });
     }
 
-    // Bug 11 — brain_score breakdown. When the total is < 100, show which
-    // components contributed the deficit so users know what to fix.
-    // Uses distinct *_score field names (not overloading link_coverage /
-    // timeline_coverage, which are entity-scoped).
-    if (health.brain_score < 100) {
-      const parts = [
-        `embed ${health.embed_coverage_score}/35`,
-        `links ${health.link_density_score}/25`,
-        `timeline density (entity and event pages) ${health.timeline_coverage_score}/15`,
-        `orphans ${health.no_orphans_score}/15`,
-        `dead-links ${health.no_dead_links_score}/10`,
-      ];
-      checks.push({
-        name: 'brain_score',
-        status: health.brain_score >= 70 ? 'ok' : 'warn',
-        message: `Brain score ${health.brain_score}/100 (${parts.join(', ')})`,
-        ...(health.brain_score >= 70 ? {} : { fix: brainScorePlanFix() }),
-      });
-    } else {
-      checks.push({ name: 'brain_score', status: 'ok', message: `Brain score 100/100` });
-    }
+    checks.push(formatDoctorBrainScoreCheck(health, await embeddingsDisabled(engine), { breakdown: true }));
   } catch {
     checks.push(checkError('graph_coverage', 'check graph coverage'));
   }
@@ -305,13 +288,15 @@ export const staleMentionsEntry: DoctorEntry = {
 };
 
 async function runTimelineHistory(ctx: DoctorContext): Promise<Check[]> {
-  const { orphanRatioSourceId, progress, only } = ctx;
+  const { orphanRatioSourceId, progress } = ctx;
+  const only = priorityRunNames(ctx.only, ctx.priority ?? 'all', timelineHistoryEntry.emits);
   const engine = connectedEngine(ctx);
   const checks: Check[] = [];
 
   // 9d. Wave 2 residual-state signals (#5567, #5525): database-only timeline
   // rows and derived pages without explicit visibility. Bounded, never throw.
-  // #7343: under --only, run just the named checks of this entry.
+  // #7343: under --only, run just the named checks of this entry; GST-4426: under --priority, just that priority's,
+  // so a hygiene scan never spends the entry budget a p0 result needs.
   progress.heartbeat('timeline_history');
   {
     if (!only || only.has('timeline_history')) {
@@ -320,7 +305,7 @@ async function runTimelineHistory(ctx: DoctorContext): Promise<Check[]> {
     }
     // Wave checks registered in doctor/wave-checks.ts rather than inline here.
     const { runWaveChecks } = await import('../wave-checks.ts');
-    for (const finding of await runWaveChecks(engine, { only: 'wave', ids: only ?? undefined, sourceIds: orphanRatioSourceId ? [orphanRatioSourceId] : undefined })) checks.push(finding.check);
+    for (const finding of await runWaveChecks(engine, { only: 'wave', ids: only, sourceIds: doctorSourceIds(ctx) })) checks.push(finding.check);
   }
   return checks;
 }
@@ -362,6 +347,7 @@ export const timelineHistoryEntry: DoctorEntry = {
   name: 'timeline_history',
   emits: [
     'timeline_history',
+    'privacy_label_ignored',
     'safe_index_pending',
     'credential_projection_pending',
     'connector_checkpoints',
@@ -378,6 +364,8 @@ export const timelineHistoryEntry: DoctorEntry = {
     'foreign_ownership_marker',
     'coordination_lock_location',
     'unbound_source',
+    'dream_write_deferred',
+    'embedding_restamp_stalled',
     'writer_version',
     'segmented_storage',
     'self_capture',
@@ -394,6 +382,7 @@ export const timelineHistoryEntry: DoctorEntry = {
     'generation_pending',
     'extractor_facts_expired',
     'unwithdrawn_facts',
+    'purged_page_facts',
     'conversation_label_facts',
     'conversation_outcomes_stale',
     'captured_facts_active',
@@ -401,6 +390,7 @@ export const timelineHistoryEntry: DoctorEntry = {
     'facts_redaction_marker',
     'fact_bulk_dates',
     'loop_facts_drift',
+    'people_promotions_pending',
     'ontology_facts_fenced',
     'stale_frontmatter_keys',
     'maintenance_write_drift',

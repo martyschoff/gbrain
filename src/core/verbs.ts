@@ -30,6 +30,7 @@ import type { Operation } from './operations.ts';
 import { WRITE_RECEIPT_SCHEMA, WRITE_REQUEST_PARAM, AGENT_CONTENT_PARAMS, CONTENT_ORIGIN_PARAM } from './persistence/params.ts';
 import { WRITE_ERROR_CODES } from './persistence/types.ts';
 import { isStrictIsoDateTime } from './utils.ts';
+import { ENTITY_INCLUDE_META_PARAM, includeFullMeta, leanEntityCard } from './lean-meta.ts';
 
 /** Frozen protocol version for the MEMORY_VERBS v1 verb set. Single source of truth. */
 export const MEMORY_VERBS_VERSION = 1;
@@ -84,7 +85,7 @@ const remember: Operation = {
     },
     ttl: {
       type: 'string',
-      description: '"30d", "12h", ISO; omit = never.',
+      description: '"30d", "12h", ISO; omit=never.',
     },
     valid_from: {
       type: 'string',
@@ -106,7 +107,7 @@ const remember: Operation = {
     },
     share: {
       type: 'boolean',
-      description: 'Members save privately; true: all source readers recall it. Share team work, not facts about a person.',
+      description: 'Members private, owner shared; true shares to source. Not for facts about a person.',
     },
     visibility: {
       type: 'string',
@@ -119,17 +120,19 @@ const remember: Operation = {
     claim_value: { type: 'number', description: 'Typed claim value (finite number).', fullSurfaceOnly: true },
     claim_unit: { type: 'string', description: 'Typed claim unit, e.g. USD.', fullSurfaceOnly: true },
     claim_period: { type: 'string', description: 'Typed claim period, e.g. monthly.', fullSurfaceOnly: true },
+    facet: { type: 'string', description: 'Profile facet (diet, allergy, size.shoe, brand, style, constraint, schedule, household, instruction, other); no entity: your own profile.', fullSurfaceOnly: true },
   },
   mutating: true,
   scope: 'write',
   verb: true,
-  annotations: { title: 'remember (memory write)', idempotentHint: true },
+  annotations: { title: 'remember (memory write)', destructiveHint: false, idempotentHint: true },
   handler: async (ctx, p) => {
     const [{ verbError }, { parseTtlParam }] = await Promise.all([import('./ops/contract.ts'), import('./ops/facts.ts')]);
     if (p.items !== undefined) {
       const { runRememberBatch } = await import('./remember-batch.ts');
       return runRememberBatch(ctx, p, remember.handler, (code, message, suggestion) => verbError(code as never, message, suggestion));
     }
+    p = await (await import('./profile/remember.ts')).profileRemember(ctx, p);
     const { unquoteFactText } = await import('./search/transcript-quote.ts');
     // #8377: a fact an agent copied out of a quoted read (recall, context_pack, hot memory) is stored without the fence.
     const fact = typeof p.fact === 'string' ? (ctx.remote === false ? p.fact : unquoteFactText(p.fact)).trim() : '';
@@ -193,8 +196,16 @@ const remember: Operation = {
     const attested = ctx.attestedOp !== 'memory_write' && (await import('./search/private-visibility.ts')).currentCallerAccess().actor != null;
     if (attested && p.share === true) throw memberFacts.attestedShareRefused(verbError);
     // GST-2243: a member shares only with share: true, so its explicit visibility "world" is refused, never quietly made private.
-    if (p.share !== true && p.visibility === 'world' && ctx.attestedOp !== 'memory_write' && memberFacts.memberFactPage(ctx)) {
+    // GST-2346 D1: the brain owner speaking for itself is not refused; its "world" is saved shared.
+    if (p.share !== true && p.visibility === 'world' && ctx.attestedOp !== 'memory_write' && memberFacts.memberFactPage(ctx) && !memberFacts.ownerSpeaksForItself(ctx)) {
       if (attested) throw memberFacts.attestedShareRefused(verbError);
+      // GST-2897 B: a fact about another member is never pointed at share: true, which holds it for the brain owner.
+      const subject = typeof p.entity === 'string' ? await memberFacts.otherMemberSubject(ctx.engine, p.entity.trim()) : null;
+      if (subject) {
+        throw Object.assign(verbError('invalid_params', 'remember: a member credential cannot save a fact with visibility "world"; nothing was saved.',
+          `${p.entity} is about member ${subject}. Retry with no visibility to keep the fact on your own member page; a shared fact about another member is held private until the brain owner confirms it.`),
+          { reason: 'member_share_required' });
+      }
       throw Object.assign(verbError('invalid_params', 'remember: a member credential shares a fact with share: true, not visibility "world"; nothing was saved.',
         'Retry the same call with share: true in place of visibility "world" to share a fact about the team\'s work with everyone who reads this source, or with no visibility to keep a fact about a person on your own member page. A member shares only this way: pass share: true, never visibility "world".'),
         { reason: 'member_share_required' });
@@ -256,10 +267,11 @@ const entity: Operation = {
   mutating: false,
   idempotent: true,
   outputRedaction: 'retrieval',
-  description: 'Person/company/account card, zero LLM. Previews are not evidence: fetch the page before stating status or dates. Miss: found:false with near matches (create_safety). Facts: recall.',
+  description: 'Entity card, zero LLM. Fetch page before stating status/dates. Miss: found:false with near matches (create_safety). Facts: recall.',
   params: {
     name: { type: 'string', description: 'Name, alias or slug.' },
-    names: { type: 'array', items: { type: 'string' }, description: 'Or up to 50 names/codes at once: compact rows.' },
+    names: { type: 'array', items: { type: 'string' }, description: 'Up to 50 names/codes: compact rows.' },
+    include_meta: ENTITY_INCLUDE_META_PARAM,
     source_id: { type: 'string', description: 'Read only this source. Default: your source first, then every source you can read.', fullSurfaceOnly: true },
     prefer_source_id: { type: 'string', description: 'Source to try first (thin clients send .gbrain-source here); never narrows.', fullSurfaceOnly: true },
     variants: { type: 'boolean', description: 'false: exact names only. Default true: with no exact match, one unambiguous name variant (card.match says which).', fullSurfaceOnly: true },
@@ -276,7 +288,8 @@ const entity: Operation = {
       const notice = ambientMissNotice('entity', walk, misses.filter(m => m.foundIn !== walk.ambient?.sourceId));
       if (notice) ctx.emitNotice?.(notice);
     };
-    if (p.names !== undefined) {
+    const emptyNamesBesideName = Array.isArray(p.names) && p.names.length === 0 && typeof p.name === 'string' && p.name.trim() !== '';
+    if (p.names !== undefined && !emptyNamesBesideName) {
       const { ENTITY_NAMES_MAX, lookupEntityNames } = await import('./verbs/entity-names.ts');
       const names = Array.isArray(p.names) ? p.names.filter((n): n is string => typeof n === 'string' && n.trim() !== '') : [];
       if (p.name !== undefined || !names.length || names.length > ENTITY_NAMES_MAX) {
@@ -284,13 +297,17 @@ const entity: Operation = {
           `Pass either name: "Alice Example" for one full card, or names: ["Alice Example", "WGCO"] (up to ${ENTITY_NAMES_MAX}) for compact rows.`);
       }
       const t0 = Date.now();
-      const out = await lookupEntityNames(ctx.engine, walk.home, names, { remote: ctx.remote !== false, sources: walk.sources, surfaceCeiling: ctx.surfaceCeiling, variants: p.variants !== false,
+      const { degraded, ...out } = await lookupEntityNames(ctx.engine, walk.home, names, { remote: ctx.remote !== false, sources: walk.sources, pinnedSource: typeof p.source_id === 'string' && p.source_id.trim() !== '', surfaceCeiling: ctx.surfaceCeiling, variants: p.variants !== false,
         emitNotice: n => ctx.emitNotice?.(n) });
+      // A failed lookup read is marked degraded (the shape search uses), never left as a clean found:false row.
+      if (degraded?.length) ctx.emitResponseMeta?.('retrieval', { degraded });
       ambientMiss(out.results.map(r => ({ name: r.name, ...(r.found ? { foundIn: r.source_id } : {}) })));
       return { protocol_version: 1, latency_ms: Date.now() - t0, ...out };
     }
     const name = typeof p.name === 'string' ? p.name.trim() : '';
     if (!name) {
+      const slug = typeof p.slug === 'string' ? p.slug.trim() : '';
+      if (slug) throw verbError('invalid_params', 'entity takes name, not slug.', `Pass the slug as name: entity {name: ${JSON.stringify(slug)}}.`);
       throw verbError(
         'invalid_params',
         'name must be a non-empty string.',
@@ -304,6 +321,9 @@ const entity: Operation = {
       omitQuarantined: ctx.remote !== false, // #5575: like get_page, a remote reader never gets a quarantined page's card
       emitNotice: n => ctx.emitNotice?.(n),
     });
+    // A failed lookup read rides _meta.retrieval.degraded: the call is marked `[gbrain degraded: entity_lookup_failed]`
+    // (MCP `_meta.degraded`, CLI `degraded` key or stderr line), and the body stays the unchanged found:false shape.
+    if (result.degraded?.length) ctx.emitResponseMeta?.('retrieval', { degraded: result.degraded });
     const coverage = result.card?.coverage ?? result.coverage;
     if (coverage) {
       const { mentionCoverageNotice } = await import('./mentions/coverage.ts');
@@ -315,13 +335,17 @@ const entity: Operation = {
       const { siblingsCappedNotice } = await import('./verbs/entity-card-identity.ts');
       ctx.emitNotice?.(siblingsCappedNotice(result.card.entity.slug));
     }
+    const fullMeta = includeFullMeta(ctx, p);
+    const card = result.card ? (fullMeta ? result.card : leanEntityCard(result.card)) : undefined;
+    const missCoverage = !result.card && result.coverage && (fullMeta || result.coverage.state !== 'complete' || result.coverage.degraded === true)
+      ? result.coverage : undefined;
     return {
       protocol_version: MEMORY_VERBS_VERSION,
       found: result.found,
       latency_ms: Date.now() - t0,
-      ...(result.card ? { card: result.card } : {}),
+      ...(card ? { card } : {}),
       ...(result.suggestions !== undefined ? { suggestions: result.suggestions } : {}),
-      ...(!result.card && result.coverage ? { coverage: result.coverage } : {}),
+      ...(missCoverage ? { coverage: missCoverage } : {}),
       ...(result.text_mentions ? { text_mentions: result.text_mentions } : {}),
       ...(result.ambiguous ? { ambiguous: true } : {}),
     };
@@ -358,7 +382,7 @@ const synthesize: Operation = {
   verb: true,
   annotations: { title: 'synthesize (slow, costly — LLM-backed)', readOnlyHint: true },
   handler: async (ctx, p) => {
-    const [{ verbError }, { sourceScopeOpts }] = await Promise.all([import('./ops/contract.ts'), import('./ops/context.ts')]);
+    const [{ verbError }, { sourceScopeOpts, readHolders }] = await Promise.all([import('./ops/contract.ts'), import('./ops/context.ts')]);
     const question = typeof p.question === 'string' ? p.question.trim() : '';
     if (!question) {
       throw verbError(
@@ -376,7 +400,7 @@ const synthesize: Operation = {
       question,
       since: p.since ? String(p.since) : undefined,
       until: p.until ? String(p.until) : undefined,
-      takesHoldersAllowList: ctx.takesHoldersAllowList,
+      takesHoldersAllowList: readHolders(ctx),
       ...(scope.sourceId !== undefined ? { sourceId: scope.sourceId } : {}),
       ...(scope.sourceIds !== undefined ? { allowedSources: scope.sourceIds } : {}),
       // Fail-closed: only a context that explicitly says local gets local.
@@ -483,11 +507,12 @@ const forget: Operation = {
   name: 'forget',
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  description: 'Expire a remembered fact by its fact_id (never a page slug). Idempotent; the audit trail is kept.',
+  description: 'Expire a fact by fact_id (not slug). Idempotent; audit kept.',
   params: {
     request_id: WRITE_REQUEST_PARAM,
-    id: { type: 'string', required: true, description: 'fact_id from remember or recall.' },
-    reason: { type: 'string', description: 'Audit note (default "forgotten").' },
+    fact_id: { type: 'string', description: 'From remember/recall.' },
+    id: { type: 'string', description: 'fact_id alias.' },
+    reason: { type: 'string', description: 'Audit note.' },
     semantic_review: { type: 'boolean', description: 'false: skip overnight rewording review.', fullSurfaceOnly: true },
   },
   mutating: true,
@@ -496,12 +521,34 @@ const forget: Operation = {
   annotations: { title: 'forget (expire a fact)', destructiveHint: true, idempotentHint: true },
   handler: async (ctx, p) => {
     const { verbError } = await import('./ops/contract.ts');
-    const rawId = typeof p.id === 'string' ? p.id.trim() : typeof p.id === 'number' ? String(p.id) : '';
+    const toId = (key: 'fact_id' | 'id', v: unknown) => {
+      if (v === undefined || v === null) return '';
+      if (typeof v === 'string') return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+      throw verbError('invalid_params', `Parameter "${key}" must be a string.`, 'Pass `fact_id` (or legacy `id`) as a string from remember or recall.');
+    };
+    const rawFactId = toId('fact_id', p.fact_id);
+    const rawAliasId = toId('id', p.id);
+    if (rawFactId && rawAliasId && rawFactId !== rawAliasId) {
+      throw verbError(
+        'invalid_params',
+        'Conflicting fact_id and id parameters.',
+        'Pass `fact_id` or `id` (or identical values for both) — never two different fact ids.',
+      );
+    }
+    const rawId = rawFactId || rawAliasId;
+    if (!rawId) {
+      throw verbError(
+        'invalid_params',
+        'Missing required parameter: fact_id (or id).',
+        'Pass `fact_id` (or legacy `id`) as a string from remember or recall. Example: forget {"fact_id": "42"}.',
+      );
+    }
     const numericId = Number(rawId);
-    if (!rawId || !Number.isInteger(numericId) || numericId <= 0) {
+    if (!Number.isSafeInteger(numericId) || numericId <= 0) {
       throw verbError(
         'not_found',
-        `No fact with id "${String(p.id)}".`,
+        `No fact with id "${rawId}".`,
         'Pass the opaque string id returned by remember or recall (facts[].fact_id) — page slugs are not fact ids.',
       );
     }
@@ -511,9 +558,10 @@ const forget: Operation = {
       return { dry_run: true, action: 'forget', id: rawId, protocol_version: MEMORY_VERBS_VERSION };
     }
 
+    const { fact_id: _factId, ...rest } = p;
     const { submitForgetMutation } = await import('./persistence/memory-mutations.ts');
     const { runMemoryWrite } = await import('./persistence/verb-errors.ts');
-    const out = await runMemoryWrite(() => submitForgetMutation(ctx, 'forget', { ...p, id: rawId, ...(reason ? { reason } : {}) }));
+    const out = await runMemoryWrite(() => submitForgetMutation(ctx, 'forget', { ...rest, id: rawId, ...(reason ? { reason } : {}) }));
     recordFunnelEvent('withdrawal');
     return out;
   },
@@ -628,9 +676,9 @@ export const RESPONSE_SCHEMAS: Record<VerbName, Record<string, unknown>> = {
       facts_order: { type: 'string', enum: ['relevance', 'newest'], description: 'How facts[] is ordered: relevance (question passed) or newest. A server without question ranking omits it.' },
       facts_degraded: {
         type: 'object',
-        description: 'Present when question ranking ran without full semantic matching.',
+        description: 'Present when question ranking ran without full semantic matching, or date headers could not read when facts were said.',
         properties: {
-          reason: { type: 'string', description: 'Why the cosine arm did not run: keyword_only_no_embedding_provider, keyword_only_embedding_disabled, embed_timeout, embed_unavailable, no_query_terms or facts_embedding_column_missing.' },
+          reason: { type: 'string', description: 'Why the cosine arm did not run: keyword_only_no_embedding_provider, keyword_only_embedding_disabled, embed_timeout, embed_unavailable, no_query_terms or facts_embedding_column_missing; or fact_observed_date_unavailable: date headers show observed unknown because the source-page read failed.' },
           unembedded: { type: 'integer', description: 'Facts in scope without a comparable embedding (ranked by word overlap only).' },
         },
       },
@@ -873,6 +921,19 @@ export const RESPONSE_SCHEMAS: Record<VerbName, Record<string, unknown>> = {
           next: { type: 'string' },
         },
       },
+      stale_compiled_views: {
+        type: 'array',
+        description: 'Local-only (never populated for remote callers): tracked compiled summary files whose rendered pages or source were touched by this world withdrawal.',
+        items: {
+          type: 'object',
+          required: ['path', 'command', 'cwd'],
+          properties: {
+            path: { type: 'string' },
+            command: { type: 'string' },
+            cwd: { type: 'string' },
+          },
+        },
+      },
     },
   },
   // v0.45.7 (issue #1) — ambient recall. World-only by default; include_private
@@ -970,7 +1031,7 @@ export const RESPONSE_SCHEMAS: Record<VerbName, Record<string, unknown>> = {
             fact: { type: 'string' },
             kind: { type: 'string' },
             entity_slug: { type: ['string', 'null'] },
-            valid_from: { type: 'string' },
+            valid_from: { type: ['string', 'null'], description: 'Null when the event date is unknown.' },
             confidence: { type: 'number' },
             fact_id: { type: 'string', description: 'Opaque protocol id — the value forget accepts.' },
             provenance: { type: ['string', 'null'], description: 'The stored source attribution (remember --provenance).' },
@@ -990,7 +1051,7 @@ export const RESPONSE_SCHEMAS: Record<VerbName, Record<string, unknown>> = {
             fact: { type: 'string' },
             kind: { type: 'string' },
             entity_slug: { type: ['string', 'null'] },
-            valid_from: { type: 'string' },
+            valid_from: { type: ['string', 'null'], description: 'Null when the event date is unknown.' },
             context: { type: ['string', 'null'] },
             confidence: { type: 'number' },
             attributed_to: { type: ['string', 'null'] },
@@ -1072,7 +1133,7 @@ export const RESPONSE_SCHEMAS: Record<VerbName, Record<string, unknown>> = {
             fact: { type: 'string' },
             kind: { type: 'string' },
             entity_slug: { type: ['string', 'null'] },
-            valid_from: { type: 'string' },
+            valid_from: { type: ['string', 'null'], description: 'Null when the event date is unknown.' },
             confidence: { type: 'number' },
             fact_id: { type: 'string', description: 'Opaque protocol id — the value forget accepts.' },
             provenance: { type: ['string', 'null'], description: 'The stored source attribution (remember --provenance).' },

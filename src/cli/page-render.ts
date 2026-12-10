@@ -29,12 +29,14 @@ import type { BrainEngine } from '../core/engine.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { opError } from '../core/ops/contract.ts';
 import { transcriptFence, unquoteTranscriptText } from '../core/search/transcript-quote.ts';
+import { guestWarningLine } from '../core/guests/marker.ts';
 import { readFix } from '../core/ops/op-fix.ts';
 import { PAGE_MAX_BYTES } from '../core/page-size-policy.ts';
 import { isSegmentedPage } from '../core/page-body/page-shape.ts';
 import { VALID_TIME_NOT_IN_FORCE_EXIT_CODE } from '../core/exit-codes.ts';
 import { assertValidTimeEcho } from '../core/valid-time.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
+import { parseSlugLineAnchor } from '../core/line-anchors.ts';
 
 /** Window size the thin client asks for while paging a whole page. */
 export const REMOTE_PAGE_WINDOW_BYTES = 512 * 1024;
@@ -46,8 +48,9 @@ function partialNote(r: GetPageResult): string {
   const size = r.size ?? {};
   const total = typeof size.total_bytes === 'number' ? `${size.total_bytes} bytes` : 'unknown size';
   if (r.window && typeof r.window.byte_start === 'number') {
+    const focus = typeof r.focus_line === 'number' ? `, focus line ${r.focus_line}` : '';
     const next = r.next_cursor ? ` Read on: gbrain get ${r.slug} --cursor ${r.next_cursor}` : '';
-    return `[gbrain] partial page: bytes ${r.window.byte_start}-${r.window.byte_end} of ${total} (lines ${r.window.line_start}-${r.window.line_end}).${next}`;
+    return `[gbrain] partial page: bytes ${r.window.byte_start}-${r.window.byte_end} of ${total} (lines ${r.window.line_start}-${r.window.line_end}${focus}).${next}`;
   }
   return `[gbrain] partial page (${r.body}, ${total}): no page body was printed. Whole page: gbrain get ${r.slug} --body full`;
 }
@@ -131,8 +134,12 @@ export function asOfExitCode(r: GetPageResult | null | undefined): number {
   return r.compiled_truth === undefined && !r.window ? 1 : 0;
 }
 
-/** stdout text for one get_page result; partial responses add a stderr note. */
+/** stdout text for one get_page result; partial responses add a stderr note. A guest page's text starts with its warning line (GBRA-504). */
 export function formatGetPage(r: GetPageResult): string {
+  if (r.guest) {
+    const text = formatGetPage({ ...r, guest: undefined });
+    return text && `${guestWarningLine(r.guest)}\n${text}`;
+  }
   if (r.valid_time) process.stderr.write(validTimeLine(r.valid_time) + '\n');
   if (asOfNotInForce(r)) return `status: ${r.valid_time.status}\nwhy: ${r.valid_time.why ?? 'none'}\n`;
   if (r.valid_time?.history !== undefined && r.compiled_truth === undefined && !r.window) return '';
@@ -140,6 +147,7 @@ export function formatGetPage(r: GetPageResult): string {
     return `Ambiguous slug. Did you mean:\n${r.candidates.map((c: string) => `  ${c}`).join('\n')}\n`;
   }
   if (typeof r.body !== 'string') {
+    if (typeof r.content === 'string' && r.revision) process.stderr.write(`[gbrain] revision ${r.revision}: put or delete this page with --expected-revision ${r.revision}.\n`);
     return serializeMarkdown(r.frontmatter || {}, r.compiled_truth || '', r.timeline || '', { type: r.type, title: r.title, tags: r.tags || [] });
   }
   if (r.section || r.grep) return renderSlice(r);
@@ -157,8 +165,15 @@ export function remoteErrorCode(e: unknown): string | undefined {
   return err?.canonical ?? (typeof err?.code === 'string' ? err.code : undefined);
 }
 
-/** True when a get_page call named no body mode, selector, round-trip flag or as_of date: the caller wants the page as it is now. */
-export function wantsWholePage(params: Record<string, unknown>): boolean {
+function refusedLiteralSlug(error: unknown): string | undefined {
+  const err = error as { detail?: { fix?: { mcp?: { arguments?: Record<string, unknown> } } }; fix?: { mcp?: { arguments?: Record<string, unknown> } } } | null;
+  const slug = err?.detail?.fix?.mcp?.arguments?.slug ?? err?.fix?.mcp?.arguments?.slug;
+  return typeof slug === 'string' ? slug : undefined;
+}
+
+/** True when a get_page call named no body mode, selector, line anchor, round-trip flag or as_of date: the caller wants the page as it is now. A whole-page refusal naming the exact literal slug overrides anchor stripping. */
+export function wantsWholePage(params: Record<string, unknown>, refusalError?: unknown): boolean {
+  if (typeof params.slug === 'string' && parseSlugLineAnchor(params.slug) !== null && refusedLiteralSlug(refusalError) !== params.slug) return false;
   return ['body', 'lines', 'bytes', 'around_chunk_id', 'cursor', 'include_content', 'content_only', 'section', 'grep', 'as_of'].every(k => params[k] === undefined);
 }
 
@@ -296,7 +311,7 @@ export const SEGMENTED_STREAMED = Symbol('segmented page streamed');
  */
 export async function streamSegmentedGet(engine: BrainEngine, params: Record<string, unknown>, error: unknown, write: (text: string) => Promise<void>): Promise<boolean> {
   const ref = (error as { fix?: { mcp?: { arguments?: Record<string, unknown> } } } | null)?.fix?.mcp?.arguments;
-  if (remoteErrorCode(error) !== 'page_body_segmented' || !wantsWholePage(params) || typeof ref?.slug !== 'string' || typeof ref.source_id !== 'string') return false;
+  if (remoteErrorCode(error) !== 'page_body_segmented' || !wantsWholePage(params, error) || typeof ref?.slug !== 'string' || typeof ref.source_id !== 'string') return false;
   const snapshot = await engine.readPageSnapshot(ref.slug, { sourceId: ref.source_id, includeDeleted: params.include_deleted === true });
   if (!snapshot || !isSegmentedPage(snapshot.page)) return false;
   const { page, tags } = snapshot;

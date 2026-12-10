@@ -1,5 +1,6 @@
 import { parseSubmissionAuthority, type SubmissionAuthority } from './submission-authority.ts';
 import { parseSpendAuthorization, type JobSpendContext, type SpendAuthorization } from './spend-record.ts';
+import type { DoomLoopConfigSnapshot, DoomLoopDiagnostic } from './doom-loop.ts';
 /**
  * Minions — BullMQ-inspired Postgres-native job queue for GBrain.
  *
@@ -270,6 +271,9 @@ export interface MinionWorkerOpts {
   longJobNames?: readonly string[];
   /** #7242: slots kept free of long jobs when concurrency >= 2 (at least one slot still takes long jobs). Default 1; 0 disables. */
   shortJobReservedSlots?: number;
+  /** GST-2529: how long a watchdog-marked job waits before this worker stops claiming to drain and run it alone. Default 60000.
+   *  The worker looks for such a job at most every 5 s and otherwise claims in plain priority order. */
+  watchdogSuspectWaitMs?: number;
 }
 
 // --- Job Context (passed to handlers) ---
@@ -699,6 +703,12 @@ export interface SubagentHandlerData {
    * Read by audit + diagnostic surfaces (jobs get / dashboard).
    */
   self_fix_cluster?: string;
+  /**
+   * GST-5462 (sb2-07): per-job doom-loop config override. Trusted local jobs
+   * may configure thresholds; remote submit_agent callers are clamped so they
+   * can never disable or loosen operator thresholds.
+   */
+  doom_loop?: Partial<DoomLoopConfigSnapshot>;
 }
 
 /**
@@ -782,6 +792,7 @@ export type SubagentStopReason =
   | 'max_turns'   // hit max_turns budget before end_turn
   | 'max_tokens'  // final turn hit the output-token cap — result text is TRUNCATED (#2778)
   | 'refusal'     // detected via stop_reason + content shape
+  | 'doom_loop'   // stopped after repeated identical tool outcomes (GST-5462)
   | 'error';      // unrecoverable (empty response retry exhausted, etc.)
 
 /**
@@ -840,6 +851,8 @@ export interface SubagentResult {
    * completion that `require_writes` must not dead-letter.
    */
   oneshot_skipped?: boolean;
+  /** GST-5462: diagnostic summary when stop_reason === 'doom_loop'. */
+  doom_loop?: DoomLoopDiagnostic;
 }
 
 /**
@@ -864,4 +877,28 @@ export function jobActorSql(first: number, alias?: string): string {
   const actingFor = `${grant}->'actingFor'`;
   const audience = `COALESCE(CASE WHEN jsonb_typeof(${actingFor}) = 'array' THEN (SELECT string_agg(DISTINCT e COLLATE "C", ',' ORDER BY e COLLATE "C") FROM jsonb_array_elements_text(${actingFor}) e) WHEN ${actingFor} IS NOT NULL THEN '!' END, '') = $${first + 3}::text`;
   return [...['system', 'external_id', 'member'].map((key, i) => `COALESCE(${grant}->'actor'->>'${key}', '') = $${first + i}::text`), audience].join(' AND ');
+}
+
+/**
+ * GST-4010: the remote caller a fenced job read or control matches (ops/jobs.ts agentOwnerFence). `principal` is the
+ * verifier-derived credential every remote submission records as submission_authority.principal; `clientId` matches the
+ * `__owner_client_id` stamp of agent rows queued before submission authority existed; `actor` is jobActorSql's.
+ */
+export interface JobOwner { principal: { kind: string; id: string } | null; clientId: string | null; actor: JobActor }
+
+/**
+ * SQL: the job belongs to the JobOwner in the seven parameters starting at `$first` (jobOwnerParams). A job with a
+ * recorded principal matches on that principal only, so caller-visible data can never claim a remote job; a job with
+ * none (local or pre-authority rows) matches only its `__owner_client_id` stamp. Either way its actor and audience must
+ * equal the caller's. `alias` is a code-provided table alias.
+ */
+export function jobOwnedSql(first: number, alias?: string): string {
+  const t = alias ? `${alias}.` : '';
+  const principal = `${t}submission_authority->'principal'`;
+  return `((${principal}->>'kind' = $${first}::text AND ${principal}->>'id' = $${first + 1}::text)
+      OR (${principal} IS NULL AND ${t}data->>'__owner_client_id' = $${first + 2}::text)) AND ${jobActorSql(first + 3, alias)}`;
+}
+
+export function jobOwnerParams(owner: JobOwner): unknown[] {
+  return [owner.principal?.kind ?? null, owner.principal?.id ?? null, owner.clientId, ...owner.actor];
 }

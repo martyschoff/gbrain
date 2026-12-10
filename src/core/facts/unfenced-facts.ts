@@ -22,7 +22,8 @@
  * skipped) or the source has a `local_path` and the page's canonical file
  * exists on this host. Everything else is counted and left alone: a NULL
  * entity slug, a missing page or file, a source without a checkout here, or
- * (unmanaged, #6946) a clone gbrain owns, whose checkout is never written.
+ * (unmanaged, #6946, #7098) a clone gbrain owns or a read-only mirror, whose
+ * checkout is never written.
  *
  * Adoption oracle (#6278, `adoptableClaim`): the fence codec trims a claim,
  * folds CRLF/CR to LF, reads `~~x~~` as a struck row and `<br>` as a line
@@ -58,17 +59,19 @@ import type { BrainEngine } from '../engine.ts';
 import { sanitizeText } from '../batch-rows.ts';
 import { isDurabilityHardened } from '../brain-repo-durability.ts';
 import { factsFenceHeld } from '../generations/fence-evidence.ts';
-import { readFenceBlocks } from '../generations/fence.ts';
-import { fenceCellReadBackProblem, formatFenceDate, normalizeClaimWhitespace, parseFactsFence, renderFactsTable, replaceOrInsertFactsFence, type FactAttribution, type ParsedFact } from '../facts-fence.ts';
+import { clearFenceHold, FACT_FENCE_KIND, fenceOwnerKey, readFenceBlocks } from '../generations/fence.ts';
+import { fenceCellReadBackProblem, formatFenceDate, hasRepeatedSectionFactsFence, normalizeClaimWhitespace, parseAllFactsFencesFor, parseFactsFence, parseFactsFenceFor, renderFactsTable, replaceOrInsertFactsFence, isHoldingSlug, type FactAttribution, type ParsedFact } from '../facts-fence.ts';
+import { fenceRefusal, scanCanonicalFences } from '../fence-repair/refusal.ts';
 import { FENCE_SOURCE_DEFAULT } from './extract-from-fence.ts';
 import { parseMarkdown, serializePageToMarkdown } from '../markdown.ts';
 import { assertSourceFilesystemActive, hasSourceFilesystemLock, withSourceFilesystemLock } from '../minions/source-filesystem.ts';
 import { withPageLock } from '../page-lock.ts';
+import { LockUnavailableError } from '../db-lock.ts';
 import { maintenanceTransaction } from '../persistence/attribution.ts';
 import { assertLifetimeIdHeadroom } from '../persistence/journal.ts';
 import { OperationError, type OperationContext } from '../ops/contract.ts';
 import { managedPersistenceEnabled } from '../persistence/ownership.ts';
-import { maintenancePreflight, planFactFenceAdoption, submitFactFenceAdoption, submitPlannedFactFenceAdoption, type MaintenanceAuthority } from '../persistence/prepared-maintenance.ts';
+import { maintenancePreflight, planFactFenceAdoption, submitFactFenceAdoption, submitPlannedFactFenceAdoption, type HeldDrop, type MaintenanceAuthority } from '../persistence/prepared-maintenance.ts';
 import { resolveFactWriteTarget } from '../persistence/fact-write-target.ts';
 import { submissionAuthority } from '../persistence/authority.ts';
 import { currentVerifiedLocalWriter, registerLocalWriter } from '../persistence/identity.ts';
@@ -81,7 +84,9 @@ import { fileBodyMatchesStored, fileDatabaseDriftToken, mirrorFileBody, readStor
 import { isWriteThroughDisabled, resolvePageWriteTarget } from '../write-through.ts';
 import { commitFactFenceFile, gitPathState } from './fence-write.ts';
 import { isOwnedClone } from '../url-clone.ts';
+import { parseSourceConfig } from '../sources-load.ts';
 import { isSourceDbOnlySlug } from '../persistence/source-storage.ts';
+import { isRuleSlug } from '../rules/record.ts';
 
 export interface UnfencedFactRow {
   id: string;
@@ -92,7 +97,7 @@ export interface UnfencedFactRow {
   visibility: 'private' | 'world';
   notability: 'high' | 'medium' | 'low';
   context: string | null;
-  valid_from: Date;
+  valid_from: Date | null;
   valid_until: Date | null;
   source: string;
   confidence: number;
@@ -114,9 +119,15 @@ export interface UnfencedFactsOutcome {
   skipped_archived: number;
   /** Unmanaged (#6946): rows of a clone gbrain owns (`sources add --url`), kept database-only so its checkout keeps fast-forwarding. */
   skipped_url_clone: number;
+  /** Unmanaged (#7098): rows of a read-only mirror source (`gbrain sources mirror-readonly`), kept database-only for the same reason. */
+  skipped_mirror_read_only: number;
+  /** GST-4027: rows whose entity is a standing rule page stay unfenced; only the rules owner edits that page. */
+  skipped_rule_page: number;
   pages_touched: number;
   /** `<slug> (<reason>)` per page whose fence write failed; its rows stay unfenced. */
   failed_pages: string[];
+  /** #8568: pages in `failed_pages` whose fence write threw (I/O, lock, database), as opposed to holds the next run or another host settles. */
+  write_errors: number;
   /** Slugs whose fence this run wrote. */
   fenced_slugs: string[];
   /** Unmanaged: `<slug> (<reason>)` per live page whose recorded canonical file is not on this host (counted in skipped_no_page). */
@@ -174,7 +185,8 @@ export type FenceRowInput = Pick<UnfencedFactRow, 'kind' | 'visibility' | 'conte
  * attributed_to) render only when present.
  */
 export function fenceRowOf(row: FenceRowInput, rowNum: number, claim: string): ParsedFact {
-  const validFromStr = formatFenceDate(row.valid_from instanceof Date ? row.valid_from : new Date(row.valid_from));
+  const validFromStr = row.valid_from == null ? undefined
+    : formatFenceDate(row.valid_from instanceof Date ? row.valid_from : new Date(row.valid_from));
   const validUntilStr = row.valid_until
     ? formatFenceDate(row.valid_until instanceof Date ? row.valid_until : new Date(row.valid_until))
     : undefined;
@@ -261,8 +273,7 @@ export function fenceableRowCount(plan: UnfencedFactsPlan): number {
  */
 async function databaseOnlyPlacement(engine: BrainEngine, sourceId: string, slug: string):
   Promise<{ kind: 'fence'; reason: NonNullable<WriteAuthority['databaseOnlyReason']> } | { kind: 'refused' } | { kind: 'missing' }> {
-  const [page] = await engine.executeRaw<{ source_path: string | null; source_uri: string | null }>(
-    'SELECT source_path, source_uri FROM pages WHERE source_id=$1 AND slug=$2 AND deleted_at IS NULL', [sourceId, slug]);
+  const page = await engine.readPageFileOrigin(sourceId, slug);
   if (!page || page.source_path?.trim() || page.source_uri?.trim()) return { kind: 'missing' };
   const [source] = await engine.executeRaw<{ local_path: string | null; kind: string | null }>(
     "SELECT local_path, config->>'kind' AS kind FROM sources WHERE id=$1", [sourceId]);
@@ -290,33 +301,50 @@ export async function planUnfencedFacts(engine: BrainEngine, opts: { sourceId?: 
     'SELECT id, local_path, archived, config FROM sources',
   );
   const urlClones = new Set(managed ? [] : sources.filter(isOwnedClone).map(s => s.id));
+  const mirrors = new Set(managed ? [] : sources.filter(s => parseSourceConfig(s.config).mirror_read_only === true).map(s => s.id));
   const localPathById = new Map(sources.map(s => [s.id, s.local_path] as const));
   const archived = new Set(sources.filter(s => s.archived).map(s => s.id));
-  const rows = await engine.executeRaw<UnfencedFactRow>(
-    `SELECT id, source_id, entity_slug, fact, kind, visibility, notability,
-            context, valid_from, valid_until, source, confidence,
-            claim_metric, claim_value, claim_unit, claim_period, attributed_to,
-            EXISTS (SELECT 1 FROM pages p WHERE p.source_id = f.source_id
-              AND p.slug = f.entity_slug AND p.deleted_at IS NULL) AS page_exists
-       FROM facts f
-      WHERE row_num IS NULL AND expired_at IS NULL AND dimension IS NULL
-        ${opts.sourceId !== undefined ? 'AND source_id = $1' : ''}
-      ORDER BY source_id, entity_slug, id`,
+  const outcome: UnfencedFactsOutcome = {
+    scanned: 0, fenced: 0, skipped_no_entity: 0, skipped_no_local_path: 0, skipped_no_page: 0,
+    skipped_archived: 0, skipped_url_clone: 0, skipped_mirror_read_only: 0, skipped_rule_page: 0, pages_touched: 0, failed_pages: [], write_errors: 0, fenced_slugs: [], missing_files: [], unbound_refused: [], unadoptable_rows: [],
+  };
+  // #10005: every serve's maintenance sweep runs this, so the rows that can never be fenced here (no entity, no live
+  // page, a skipped source) are counted on the server and only the fenceable ones are transferred.
+  const unfenced = `row_num IS NULL AND expired_at IS NULL AND dimension IS NULL${opts.sourceId !== undefined ? ' AND source_id = $1' : ''}`;
+  const pageLive = 'EXISTS (SELECT 1 FROM pages p WHERE p.source_id = f.source_id AND p.slug = f.entity_slug AND p.deleted_at IS NULL)';
+  const counts = await engine.executeRaw<{ source_id: string; has_entity: boolean; page_exists: boolean; n: number | string }>(
+    `SELECT source_id, has_entity, page_exists, COUNT(*) AS n
+       FROM (SELECT f.source_id, f.entity_slug IS NOT NULL AS has_entity, ${pageLive} AS page_exists FROM facts f WHERE ${unfenced}) c
+      GROUP BY source_id, has_entity, page_exists`,
     opts.sourceId !== undefined ? [opts.sourceId] : [],
   );
-  const outcome: UnfencedFactsOutcome = {
-    scanned: rows.length, fenced: 0, skipped_no_entity: 0, skipped_no_local_path: 0, skipped_no_page: 0,
-    skipped_archived: 0, skipped_url_clone: 0, pages_touched: 0, failed_pages: [], fenced_slugs: [], missing_files: [], unbound_refused: [], unadoptable_rows: [],
-  };
-  const groups = new Map<string, UnfencedFactRow[]>();
-  for (const row of rows) {
-    if (row.entity_slug === null) { outcome.skipped_no_entity += 1; continue; }
+  const fenceableSources = new Set<string>();
+  for (const count of counts) {
+    const n = Number(count.n);
+    outcome.scanned += n;
+    if (!count.has_entity) { outcome.skipped_no_entity += n; continue; }
     // A managed brain publishes through the source's maintenance authority,
     // which an archived source does not grant; it never blocks the others.
-    if (managed && archived.has(row.source_id)) { outcome.skipped_archived += 1; continue; }
-    if (urlClones.has(row.source_id)) { outcome.skipped_url_clone += 1; continue; }
-    if (!localPathById.get(row.source_id) && !managed) { outcome.skipped_no_local_path += 1; continue; }
-    if (!row.page_exists) { outcome.skipped_no_page += 1; continue; }
+    if (managed && archived.has(count.source_id)) { outcome.skipped_archived += n; continue; }
+    if (mirrors.has(count.source_id)) { outcome.skipped_mirror_read_only += n; continue; }
+    if (urlClones.has(count.source_id)) { outcome.skipped_url_clone += n; continue; }
+    if (!localPathById.get(count.source_id) && !managed) { outcome.skipped_no_local_path += n; continue; }
+    if (!count.page_exists) { outcome.skipped_no_page += n; continue; }
+    fenceableSources.add(count.source_id);
+  }
+  const rows = fenceableSources.size === 0 ? [] : await engine.executeRaw<UnfencedFactRow>(
+    `SELECT id, source_id, entity_slug, fact, kind, visibility, notability,
+            context, valid_from, valid_until, source, confidence,
+            claim_metric, claim_value, claim_unit, claim_period, attributed_to, TRUE AS page_exists
+       FROM facts f
+      WHERE row_num IS NULL AND expired_at IS NULL AND dimension IS NULL
+        AND source_id = ANY($1::text[]) AND entity_slug IS NOT NULL AND ${pageLive}
+      ORDER BY source_id, entity_slug, id`,
+    [[...fenceableSources]],
+  );
+  const groups = new Map<string, UnfencedFactRow[]>();
+  for (const row of rows) {
+    if (isRuleSlug(row.entity_slug)) { outcome.skipped_rule_page += 1; continue; }
     const key = `${row.source_id}\0${row.entity_slug}`;
     groups.set(key, [...groups.get(key) ?? [], row]);
   }
@@ -351,15 +379,20 @@ export async function planUnfencedFacts(engine: BrainEngine, opts: { sourceId?: 
  * among them, nor is a row no fence ever held or a conversation-extractor row (its replay owns it).
  */
 export async function heldFenceFactRows(engine: BrainEngine, sourceId: string, slug: string): Promise<ParsedFact[]> {
-  const rows = await engine.executeRaw<FenceRowInput & { id: number; row_num: number; fact: string }>(`SELECT id, row_num, fact, kind, visibility, notability, context,
-      valid_from, valid_until, source, confidence, claim_metric, claim_value, claim_unit, claim_period, attributed_to FROM facts
+  const rows = await engine.executeRaw<FenceRowInput & { id: number; row_num: number; fact: string; entity_slug: string | null }>(`SELECT id, row_num, fact, kind, visibility, notability, context,
+      valid_from, valid_until, source, confidence, claim_metric, claim_value, claim_unit, claim_period, attributed_to, entity_slug FROM facts
      WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num IS NOT NULL AND expired_at IS NULL
        AND COALESCE(source,'') NOT LIKE 'cli:extract-conversation-facts%' ORDER BY row_num, id`, [sourceId, slug]);
   if (!rows.length) return [];
   const { held } = await factsFenceHeld(engine, { sourceId, slug, rows });
   const seen = new Set<number>();
   return rows.filter(r => held.has(Number(r.id)) && !seen.has(Number(r.row_num)) && seen.add(Number(r.row_num)))
-    .map(r => fenceRowOf(r, Number(r.row_num), r.fact));
+    .map(r => heldEntityCell(slug, r.entity_slug, fenceRowOf(r, Number(r.row_num), r.fact)));
+}
+
+/** GST-2492: on a holding page a row whose entity has no page names it in the `entity` cell; every other page renders no such cell. */
+function heldEntityCell(slug: string, entity: string | null, row: ParsedFact): ParsedFact {
+  return isHoldingSlug(slug) && entity && entity !== slug ? { ...row, entity } : row;
 }
 
 /**
@@ -388,15 +421,21 @@ export async function withHeldFactsFence<T extends { compiled_truth: string; tim
 export async function planFence(engine: BrainEngine, sourceId: string, entitySlug: string, body: string, group: UnfencedFactRow[]):
   Promise<{ body: string; assignments: Array<{ id: string; row_num: number; fact: string }>; rejected: UnadoptableFactRecord[] } | { warnings: string[] }> {
   body = (await withHeldFactsFence(engine, sourceId, entitySlug, { compiled_truth: body })).compiled_truth;
-  const existingFence = parseFactsFence(body);
-  if (existingFence.warnings.length > 0) return { warnings: existingFence.warnings };
+  if (hasRepeatedSectionFactsFence(body)) {
+    let repeated;
+    try { repeated = scanCanonicalFences(parseMarkdown(body, entitySlug)).defects.find(d => d.fence === 'facts' && d.reason === 'repeated_marker'); } catch { /* unparseable frontmatter falls back to generic repeated-marker warning */ }
+    return { warnings: [repeated ? fenceRefusal(repeated).message : 'FACTS_FENCE_REPEATED_MARKER: multiple facts fence markers in one section'] };
+  }
+  const existingFence = parseFactsFenceFor(body, { slug: entitySlug });
+  const allFences = parseAllFactsFencesFor(body, { slug: entitySlug });
+  if (allFences.warnings.length > 0) return { warnings: allFences.warnings };
   const occupiedRows = await engine.executeRaw<{ row_num: number; fact: string; source: string | null }>(
     `SELECT row_num, fact, source FROM facts
       WHERE source_id = $1 AND source_markdown_slug = $2 AND row_num IS NOT NULL`,
     [sourceId, entitySlug],
   );
   const occupied = new Map(occupiedRows.map(row => [Number(row.row_num), row]));
-  let nextRowNum = Math.max(0, ...occupied.keys(), ...existingFence.facts.map(f => f.rowNum)) + 1;
+  let nextRowNum = Math.max(0, ...occupied.keys(), ...allFences.facts.map(f => f.rowNum)) + 1;
   const claimed = new Set<number>();
   const assignments: Array<{ id: string; row_num: number; fact: string }> = [];
   const rejected: UnadoptableFactRecord[] = [];
@@ -405,19 +444,21 @@ export async function planFence(engine: BrainEngine, sourceId: string, entitySlu
   // same source and visibility (the projection's identity), or that an
   // earlier row of this group plans, is not adopted a second time. A private
   // and a world row with one text are two facts and both adopt, as before.
-  const dupKey = (claim: string, source: string | undefined, visibility: string) => `${claim}\u0000${source || FENCE_SOURCE_DEFAULT}\u0000${visibility}`;
+  // GST-2492: on a holding page a row also names its entity, and two entities' rows with one claim are two facts.
+  const cellEntity = (entity: string | null | undefined) => isHoldingSlug(entitySlug) && entity && entity !== entitySlug ? entity : '';
+  const dupKey = (claim: string, source: string | undefined, visibility: string, entity: string) => `${claim}\u0000${source || FENCE_SOURCE_DEFAULT}\u0000${visibility}\u0000${entity}`;
   const planned = new Set<string>();
   const ownedKeys = new Set(existingFence.facts.filter(f => {
     const owner = occupied.get(f.rowNum);
     return f.active && owner !== undefined && owner.fact === f.claim && (owner.source ?? '') === (f.source ?? '');
-  }).map(f => dupKey(f.claim, f.source, f.visibility)));
+  }).map(f => dupKey(f.claim, f.source, f.visibility, f.entity ?? '')));
   for (const row of group) {
     const oracle = adoptableClaim(row);
     if ('rejected' in oracle) {
       rejected.push({ source_id: sourceId, slug: entitySlug, fact_id: Number(row.id), reason: 'fence_unrenderable', class: oracle.rejected });
       continue;
     }
-    const key = dupKey(oracle.claim, row.source, row.visibility);
+    const key = dupKey(oracle.claim, row.source, row.visibility, cellEntity(row.entity_slug));
     if (planned.has(key) || ownedKeys.has(key)) {
       rejected.push({ source_id: sourceId, slug: entitySlug, fact_id: Number(row.id), reason: 'duplicate_claim', class: 'duplicate_claim' });
       continue;
@@ -430,20 +471,20 @@ export async function planFence(engine: BrainEngine, sourceId: string, entitySlu
     // cell would otherwise overwrite them.
     const existingAt = existingFence.facts.findIndex(f => {
       const owner = occupied.get(f.rowNum);
-      return f.active && !claimed.has(f.rowNum) && f.claim === oracle.claim &&
+      return f.active && !claimed.has(f.rowNum) && f.claim === oracle.claim && (f.entity ?? '') === cellEntity(row.entity_slug) &&
         (f.source ?? '') === (row.source ?? '') && (f.visibility === row.visibility || row.visibility === 'private') &&
         (!owner || owner.fact !== f.claim || (owner.source ?? '') !== (f.source ?? ''));
     });
     if (existingAt >= 0) {
       const at = existingFence.facts[existingAt].rowNum;
       const rowNum = occupied.has(at) ? nextRowNum++ : at;
-      existingFence.facts[existingAt] = fenceRowOf(row, rowNum, oracle.claim);
+      existingFence.facts[existingAt] = heldEntityCell(entitySlug, row.entity_slug, fenceRowOf(row, rowNum, oracle.claim));
       assignments.push({ id: row.id, row_num: rowNum, fact: oracle.claim });
       claimed.add(rowNum);
       continue;
     }
     const rowNum = nextRowNum++;
-    existingFence.facts.push(fenceRowOf(row, rowNum, oracle.claim));
+    existingFence.facts.push(heldEntityCell(entitySlug, row.entity_slug, fenceRowOf(row, rowNum, oracle.claim)));
     assignments.push({ id: row.id, row_num: rowNum, fact: oracle.claim });
     claimed.add(rowNum);
   }
@@ -451,7 +492,7 @@ export async function planFence(engine: BrainEngine, sourceId: string, entitySlu
   if (assignments.length === 0) return { body: rendered, assignments, rejected };
   // #6650: the page is published only when every assignment reads back from
   // the whole rendered fence the way the publisher will check it.
-  const readBack = parseFactsFence(rendered);
+  const readBack = parseFactsFenceFor(rendered, { slug: entitySlug });
   const cells = new Map(readBack.facts.map(f => [f.rowNum, f]));
   const byId = new Map(group.map(row => [row.id, row]));
   if (readBack.warnings.length > 0 || assignments.some(a => fenceCellReadBackProblem(cells.get(a.row_num), byId.get(a.id)!) !== null)) {
@@ -477,6 +518,14 @@ function factsChangedSincePlanning(body: string, assignments: Array<{ id: string
   });
 }
 
+/**
+ * #8568: a typed refusal (a revision conflict, a stored fence defect, an owner or host check) or a busy source lock is a
+ * hold the next run or the owning host settles; any other throw (I/O, database) is a fence write failure.
+ */
+export function isFenceHold(err: unknown): boolean {
+  return err instanceof OperationError || err instanceof LockUnavailableError;
+}
+
 /** Keep the typed records and name the page once in `failed_pages` with the stable token; the rows stay as they are. */
 function recordUnadoptable(outcome: UnfencedFactsOutcome, slug: string, records: UnadoptableFactRecord[]): void {
   if (records.length === 0) return;
@@ -485,28 +534,42 @@ function recordUnadoptable(outcome: UnfencedFactsOutcome, slug: string, records:
 }
 
 /** One managed page, planned read-only: what the adoption would do with it right now. */
-type ManagedPagePlan =
+export type ManagedPagePlan =
   | { kind: 'no_page' }
   | { kind: 'warnings'; warnings: string[] }
   | { kind: 'unadoptable'; records: UnadoptableFactRecord[] }
   | { kind: 'submit'; snapshot: NonNullable<Awaited<ReturnType<BrainEngine['readPageSnapshot']>>>; fence: { body: string; assignments: Array<{ id: string; row_num: number }>; rejected: UnadoptableFactRecord[] };
       request: Extract<Awaited<ReturnType<typeof planFactFenceAdoption>>, { kind: 'submit' }> };
 
-async function planManagedPage(engine: BrainEngine, authority: MaintenanceAuthority, sourceId: string, entitySlug: string, group: UnfencedFactRow[]): Promise<ManagedPagePlan> {
-  const snapshot = await engine.readPageSnapshot(entitySlug, { sourceId });
-  if (!snapshot) return { kind: 'no_page' };
-  const fence = await planFence(engine, sourceId, entitySlug, serializePageToMarkdown(snapshot.page, snapshot.tags), group);
+/** The page's current snapshot and its Facts table with `group` planned in (planFence), read-only; null when the page is gone. */
+export async function planPageFence(engine: BrainEngine, sourceId: string, slug: string, group: UnfencedFactRow[]) {
+  const snapshot = await engine.readPageSnapshot(slug, { sourceId });
+  return snapshot ? { snapshot, fence: await planFence(engine, sourceId, slug, serializePageToMarkdown(snapshot.page, snapshot.tags), group) } : null;
+}
+
+export async function planManagedPage(engine: BrainEngine, authority: MaintenanceAuthority, sourceId: string, entitySlug: string, group: UnfencedFactRow[],
+  move?: { note: string; from_entity?: string; from_slug?: string; drop?: readonly HeldDrop[] }): Promise<ManagedPagePlan> {
+  const planned = await planPageFence(engine, sourceId, entitySlug, group);
+  if (!planned) return { kind: 'no_page' };
+  const { snapshot, fence } = planned;
   if ('warnings' in fence) return { kind: 'warnings', warnings: fence.warnings };
   if (fence.assignments.length === 0) return { kind: 'unadoptable', records: fence.rejected };
   const request = await planFactFenceAdoption(engine, authority, entitySlug, {
     content: fence.body, expectedRevision: snapshot.revision,
-    assignments: fence.assignments.map(a => ({ id: Number(a.id), row_num: a.row_num })),
+    assignments: fence.assignments.map(a => ({ id: Number(a.id), row_num: a.row_num })), ...(move ? { move } : {}),
   });
   if (request.kind === 'suppressed') {
     return { kind: 'unadoptable', records: [...fence.rejected, ...fence.assignments.map(a => ({ source_id: sourceId, slug: entitySlug,
       fact_id: Number(a.id), reason: 'fence_unrenderable' as const, class: 'prior_refusal' as const, request_id: request.prior.request_id }))] };
   }
   return { kind: 'submit', snapshot, fence, request };
+}
+
+/** Whether a managed page publishes to a canonical file (it records one, or one exists at its slug path). */
+export async function pageHasFile(engine: BrainEngine, sourceId: string, slug: string, page: { source_path?: string | null; source_uri?: string | null }): Promise<boolean> {
+  if (page.source_path || page.source_uri?.startsWith('file:')) return true;
+  const target = await resolvePageWriteTarget(engine, slug, sourceId);
+  return target.ok && existsSync(target.filePath);
 }
 
 /**
@@ -555,14 +618,13 @@ async function fenceManaged(engine: BrainEngine, plan: UnfencedFactsPlan): Promi
         continue;
       }
       recordUnadoptable(outcome, entitySlug, fence.rejected);
-      const target = await resolvePageWriteTarget(engine, entitySlug, sourceId);
-      await submitPlannedFactFenceAdoption(engine, authority, entitySlug, request,
-        Boolean(snapshot.page.source_path) || snapshot.page.source_uri?.startsWith('file:') === true || (target.ok && existsSync(target.filePath)));
+      await submitPlannedFactFenceAdoption(engine, authority, entitySlug, request, await pageHasFile(engine, sourceId, entitySlug, snapshot.page));
       outcome.fenced += fence.assignments.length;
       outcome.pages_touched += 1;
       outcome.fenced_slugs.push(entitySlug);
     } catch (err) {
       outcome.failed_pages.push(`${entitySlug} (${err instanceof Error ? err.message : String(err)})`);
+      if (!isFenceHold(err)) outcome.write_errors += 1;
     }
   }
 }
@@ -594,6 +656,7 @@ async function fenceDatabaseOnlyPage(engine: BrainEngine, sourceId: string, enti
     outcome.fenced_slugs.push(entitySlug);
   } catch (err) {
     outcome.failed_pages.push(`${entitySlug} (${err instanceof Error ? err.message : String(err)})`);
+    if (!isFenceHold(err)) outcome.write_errors += 1;
   }
 }
 
@@ -658,6 +721,9 @@ async function fenceFilePage(engine: BrainEngine, sourceId: string, entitySlug: 
           [a.row_num, entitySlug, a.id, sourceId, a.fact],
         );
       }
+      if (readFenceBlocks({ compiled_truth: tmpBody }, 'facts').state === 'parsed') {
+        await clearFenceHold(tx, { kind: FACT_FENCE_KIND, sourceId, ownerKey: fenceOwnerKey(entitySlug) });
+      }
       assertSourceFilesystemActive();
       if (readFileSync(filePath, 'utf-8') !== bytes) throw new FileChangedDuringFence();
       renameSync(tmpPath, filePath);
@@ -677,6 +743,7 @@ async function fenceFilePage(engine: BrainEngine, sourceId: string, entitySlug: 
     await (hasSourceFilesystemLock(writeRoot) ? write() : withSourceFilesystemLock(engine, writeRoot, write));
   } catch (err) {
     outcome.failed_pages.push(`${entitySlug} (${err instanceof Error ? err.message : String(err)})`);
+    if (!isFenceHold(err)) outcome.write_errors += 1;
   }
 }
 

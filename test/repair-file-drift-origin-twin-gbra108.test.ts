@@ -18,6 +18,7 @@ import { liveFileDrift } from '../src/core/persistence/drift-conflicts.ts';
 import { performManagedSync } from '../src/core/persistence/sync-run.ts';
 import { repairRunner } from '../src/core/repair/registry.ts';
 import { resolveRepairScope } from '../src/core/repair/core.ts';
+import { stripGitIdentityEnv } from './helpers/git-identity-env.ts';
 import { managedBrain, settleManagedGitEffects } from './helpers/managed-brain.ts';
 import { TEST_WRITE_ATTRIBUTION } from './helpers/write-attribution.ts';
 
@@ -29,7 +30,7 @@ const BULLET = '- 2026-10-01: an appended bullet';
 const logger = { info() {}, warn() {}, error() {} };
 
 const git = (root: string, ...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid',
-  '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+  '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', env: stripGitIdentityEnv() }).trim();
 const setupRepo = ({ root }: { root: string }) => {
   mkdirSync(join(root, 'notes'), { recursive: true });
   git(root, 'init', '-q');
@@ -77,7 +78,9 @@ test('a held origin twin is listed by the preview with an apply command, and --p
   const planned = await preview(engine, 'database');
   expect(planned.residuals).toEqual({});
   expect(planned.affected).toBe(1);
-  expect(planned.listing).toEqual([{ item: `default:${SLUG}`, class: 'prefer_database', detail: 'exactly the preferred side; adopts the file at its slug path' }]);
+  // GST-2579: the external commit was never imported, so the listing names the commit the repair discards.
+  expect(planned.listing).toEqual([{ item: `default:${SLUG}`, class: 'prefer_database',
+    detail: expect.stringMatching(new RegExp(`^discards commit ${git(root, 'rev-parse', 'HEAD').slice(0, 12)} by Example on \\S+ to ${PATH}, which sync never recorded importing; exactly the preferred side; adopts the file at its slug path; drops 1 line\\(s\\) the file holds$`)) }]);
   expect((await preview(engine, 'database', planned.preview_hash!)).outcomes).toEqual({ repaired: 1 });
   await settleManagedGitEffects(engine);
   git(root, 'commit', '-qam', 'commit the repaired file');
@@ -184,3 +187,41 @@ test('an origin twin under a declared db_only path reads db_only_slug_path even 
   ambiguousSlugPath(root);
   expect(await liveFileDrift(engine, 'default', SLUG)).toMatchObject({ still_present: null, reason: 'db_only_slug_path' });
 }, { setup: ({ root }) => { setupRepo({ root }); writeFileSync(join(root, 'gbrain.yml'), 'storage:\n  db_only:\n    - notes/\n'); git(root, 'add', '-A'); git(root, 'commit', '-qm', 'db_only'); } }), 120000);
+
+/** The twin's slug-path file leaves Git's index (still on disk) and is optionally gitignored, then gains a bullet and a full sync runs. */
+async function untrackedEdit(engine: BrainEngine, root: string, ignored: boolean): Promise<void> {
+  git(root, 'rm', '-q', '--cached', PATH);
+  if (ignored) {
+    writeFileSync(join(root, '.gitignore'), `${PATH}\n`);
+    git(root, 'add', '.gitignore');
+  }
+  git(root, 'commit', '-qm', 'untrack the file');
+  appendFileSync(join(root, PATH), `${BULLET}\n`);
+  expect((await performManagedSync(engine, { ...OPTS, full: true })).status).toBe('synced');
+}
+
+test('an origin twin whose slug-path file Git does not track stays database-only, and sync holds nothing for it', () => managedBrain(async ({ engine, root }) => {
+  await legacyTwin(engine);
+  await untrackedEdit(engine, root, false);
+  expect(await holds(engine)).toEqual([]);
+  expect(await liveFileDrift(engine, 'default', SLUG)).toMatchObject(DATABASE_ONLY);
+  const planned = await preview(engine, 'file');
+  expect(planned.affected).toBe(0);
+}, { setup: setupRepo }), 120000);
+
+test('an origin twin whose slug-path file is gitignored stays database-only even when sync reads the working tree', () => managedBrain(async ({ engine, root }) => {
+  await legacyTwin(engine);
+  await engine.setConfig('sync.include_working_tree', 'true');
+  await untrackedEdit(engine, root, true);
+  expect(await holds(engine)).toEqual([]);
+  expect(await liveFileDrift(engine, 'default', SLUG)).toMatchObject(DATABASE_ONLY);
+}, { setup: setupRepo }), 120000);
+
+test('an origin twin whose untracked slug-path file sync reads from the working tree still reads drift while sync holds it', () => managedBrain(async ({ engine, root }) => {
+  await legacyTwin(engine);
+  await engine.setConfig('sync.include_working_tree', 'true');
+  await untrackedEdit(engine, root, false);
+  expect(await holds(engine)).toEqual([{ code: 'file_drift', path: PATH }]);
+  expect(await liveFileDrift(engine, 'default', SLUG)).toMatchObject({ still_present: true, reason: 'file_database_drift', path: PATH });
+}, { setup: setupRepo }), 120000);
+

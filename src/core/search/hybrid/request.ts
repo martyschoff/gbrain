@@ -11,7 +11,7 @@ import type { DegradedStageEntry, HybridSearchMeta, SearchOpts, SearchResult } f
 import { type GBrainConfig, loadConfigWithEngine } from '../../config.ts';
 import { type HybridSearchOpts, PRE_FUSION_POOL_FLOOR, compiledTruthFusionBoost } from '../hybrid.ts';
 import type { IdentityTierOpts } from '../alias-hop.ts';
-import { type IntentWeights, applyAliasMentionBoost, applyExactMatchBoost, applyTitleMentionBoost, weightsForIntent } from '../intent-weights.ts';
+import { type IntentWeights, applyAliasMentionBoost, applyExactMatchBoost, applyQualifiedTitleBoost, applyTitleMentionBoost, weightsForIntent } from '../intent-weights.ts';
 import { type QuerySuggestions, classifyQueryWithBrainPatterns } from '../query-intent.ts';
 import type { ResolveSearchModeInput, ResolvedSearchKnobs } from '../mode.ts';
 import { normalizeExpansionVariantBudget } from '../fusion-lists.ts';
@@ -32,6 +32,9 @@ import { type DecideSearchContext, decideMetaFor, resolveAndLaunchDecide } from 
 import { applySearchIntent } from '../decide-retrieval.ts';
 import { liftModeCut } from '../page-rank-cut.ts';
 import { type StageTimer, UNTIMED } from '../stage-timings.ts';
+import { searchLimitCap } from '../eval-pool-depth.ts';
+import { isLiteralQueryOperators, literalQueryOperators, parseQueryOperatorsSafe, type ParsedQueryOperators } from '../query-operators.ts';
+import { safeOperatorsMeta } from '../operator-errors.ts';
 
 /**
  * searchVector's bounded-escalation exhaustion signal: stamped on `degraded`,
@@ -55,7 +58,14 @@ export function vectorPoolMetaSink(req: HybridRequest, degraded: DegradedStageEn
  */
 export interface HybridRequest {
   engine: BrainEngine;
+  /** Raw caller query before operator extraction. */
+  rawQuery: string;
+  /** Positive semantic query (operators stripped). */
   query: string;
+  /** AST-compiled lexical query for English FTS / CJK LIKE. */
+  lexicalQuery: string;
+  /** Single-AST parsed operators (exclusions, OR-fallback, notices). */
+  operators: ParsedQueryOperators;
   opts: HybridSearchOpts | undefined;
   modeInput: ResolveSearchModeInput;
   resolvedMode: ResolvedSearchKnobs;
@@ -71,7 +81,7 @@ export interface HybridRequest {
   ctBoost: boolean | number;
   searchOpts: SearchOpts;
   identityTierOpts: IdentityTierOpts;
-  aliasHopOpts: IdentityTierOpts & { tokenHop: boolean };
+  aliasHopOpts: IdentityTierOpts & { tokenHop: boolean; qualified: boolean };
   /** WP2/T3 degradation stamp, appended by every stage. */
   degraded: DegradedStageEntry[];
   /** v0.46.15: max-escalations searchVector exhaustion event, accumulated across vector calls. */
@@ -98,6 +108,10 @@ export interface HybridRequest {
   collapse?: import('../collapse.ts').CollapseDecision;
   /** Page facts the collapse stage read, reused by its second pass after the identity tiers. */
   collapseFacts?: Map<number, import('../collapse.ts').PageFacts>;
+  /** Person page ids verified as non-stubs during alias hop so post-collapse priors preserve them. */
+  verifiedNonStubPageIds?: Set<number>;
+  /** `${source_id}:${slug}` keys matched by an exact full-query alias (exempt from thin-contact priors). */
+  fullQueryAliasKeys?: Set<string>;
   /** GBRA-156: the fused pages' facts, read beside the post-fusion stages (collapse.ts prefetchPageFacts). */
   collapsePrefetch?: Promise<Map<number, import('../collapse.ts').PageFacts> | null>;
   /** The op's stage-timing collector (`opts._timings`), or the no-op timer. */
@@ -106,11 +120,26 @@ export interface HybridRequest {
 
 const DEBUG = process.env.GBRAIN_SEARCH_DEBUG === '1';
 
+/**
+ * #9921: a non-positive limit reads as unset (the mode default, as limit 0 already does) and a negative offset as 0,
+ * matching clampSearchLimit and the search op's offset parsing, so neither reaches slice(offset, offset + limit).
+ */
+export function normalizePaging<T extends { limit?: number; offset?: number }>(opts: T | undefined): T | undefined {
+  const badLimit = opts?.limit !== undefined && !(opts.limit > 0);
+  const badOffset = opts?.offset !== undefined && !(opts.offset >= 0);
+  if (!opts || (!badLimit && !badOffset)) return opts;
+  return { ...opts, ...(badLimit ? { limit: undefined } : {}), ...(badOffset ? { offset: undefined } : {}) };
+}
+
 export async function resolveHybridRequest(
   engine: BrainEngine,
-  query: string,
+  rawQuery: string,
   opts: HybridSearchOpts | undefined,
+  preParsedOperators?: ParsedQueryOperators,
 ): Promise<HybridRequest> {
+  const operators = preParsedOperators ?? (isLiteralQueryOperators(opts) ? literalQueryOperators(rawQuery) : parseQueryOperatorsSafe(rawQuery));
+  const query = operators.cleanQuery;
+  const lexicalQuery = operators.compiledWebsearchQuery;
   // v0.32.3 search-lite mode: resolve the active mode + per-key overrides
   // once at entry. Mode supplies DEFAULTS for intentWeighting, tokenBudget,
   // expansion, and searchLimit when the caller leaves those undefined.
@@ -198,7 +227,8 @@ export async function resolveHybridRequest(
 
   const limit = opts?.limit || resolvedMode.searchLimit;
   const offset = opts?.offset || 0;
-  const innerLimit = perArmPoolLimit(limit, offset, Math.max(PRE_FUSION_POOL_FLOOR, resolvedMode.diverse_pool_depth));
+  const baseInnerLimit = perArmPoolLimit(limit, offset, Math.max(PRE_FUSION_POOL_FLOOR, resolvedMode.diverse_pool_depth));
+  const innerLimit = operators.hasExclusions ? Math.min(baseInnerLimit * 2, searchLimitCap()) : baseInnerLimit;
 
   // v0.32.x search-lite: classify intent once up front. Drives BOTH the
   // legacy auto-detail / salience / recency suggestions AND the new
@@ -298,6 +328,7 @@ export async function resolveHybridRequest(
     // Direct searchKeyword consumers (countMentions, link-extraction, eval)
     // do NOT set this. Knob: search.keywordOrFallback (rationale: ModeBundle).
     orFallback: resolvedMode.keywordOrFallback,
+    recallProbes: true,
     onKeywordIncomplete: (reason) => pushDegraded(degraded, 'keyword_candidates_incomplete', reason),
     // v0.46.15: collect searchVector's bounded-escalation exhaustion signal —
     // engines have no telemetry sink (R2-10); hybrid owns the meta emit.
@@ -314,10 +345,13 @@ export async function resolveHybridRequest(
     requireSafeChunks: opts?.requireSafeChunks,
     excludeSlugs: opts?.exclude_slugs,
     excludeSlugPrefixes: resolveHardExcludes(opts?.exclude_slug_prefixes, opts?.include_slug_prefixes),
+    type: opts?.type,
+    types: opts?.types,
   };
   const aliasHopOpts = {
     ...identityTierOpts,
     tokenHop: opts?.aliasTokenHop ?? modeInput.aliasTokenHop === 'true',
+    qualified: resolvedMode.qualified_aliases,
   };
   // WP2/T3 — degradation stamp accumulated across stages. Emitted on EVERY
   // return path (empty array = clean run) so cache rows always carry the
@@ -328,7 +362,7 @@ export async function resolveHybridRequest(
   }
 
   const req: HybridRequest = {
-    engine, query, opts, modeInput, resolvedMode, cfgForColumn, resolvedCol, limit, offset,
+    engine, rawQuery, query, lexicalQuery, operators, opts, modeInput, resolvedMode, cfgForColumn, resolvedCol, limit, offset,
     suggestions, intentWeightingOn, intentWeights, detail, detailResolved, ctBoost,
     searchOpts, identityTierOpts, aliasHopOpts, degraded,
     vectorPoolUnderfill: undefined,
@@ -342,7 +376,8 @@ export async function resolveHybridRequest(
 }
 
   // Intent identity boosts (exact/mentioned title or slug, mentioned alias),
-  // shared by the fused path and both keyword-only paths. Caller re-sorts.
+  // then the opt-in qualified title boost, which skips any row they raised.
+  // Shared by the fused path and both keyword-only paths. Caller re-sorts.
 export async function applyIdentityBoosts(req: HybridRequest, list: SearchResult[], generatedRead?: Promise<GeneratedPage[] | null>): Promise<void> {
   const { engine, query, opts, suggestions, intentWeightingOn, intentWeights, resolvedMode } = req;
   await applyGeneratedDemotion(engine, list, query, { sourceId: opts?.sourceId, sourceIds: opts?.sourceIds, excludePrivate: opts?.excludePrivate }, generatedRead);
@@ -355,12 +390,13 @@ export async function applyIdentityBoosts(req: HybridRequest, list: SearchResult
     if (intentWeightingOn && suggestions.intent !== 'concept' && !isRelationalQuery(query, resolvedMode.relational_planner)) {
       applyTitleMentionBoost(list, query);
     }
-    return;
+  } else {
+    applyExactMatchBoost(list, query, intentWeights);
+    await applyAliasMentionBoost(list, query, intentWeights, (aliases) => engine.resolveAliases(aliases, {
+      sourceId: opts?.sourceId, sourceIds: opts?.sourceIds, excludePrivate: opts?.excludePrivate,
+    }));
   }
-  applyExactMatchBoost(list, query, intentWeights);
-  await applyAliasMentionBoost(list, query, intentWeights, (aliases) => engine.resolveAliases(aliases, {
-    sourceId: opts?.sourceId, sourceIds: opts?.sourceIds, excludePrivate: opts?.excludePrivate,
-  }));
+  if (resolvedMode.title_qualified && resolvedMode.title_boost) applyQualifiedTitleBoost(list, query, resolvedMode.title_boost);
 }
 
   // A throwing user callback must never break the search hot path — onMeta
@@ -378,11 +414,12 @@ export function emitHybridMeta(req: HybridRequest, armMeta: HybridSearchMeta): v
     : armMeta;
   const decide = decideMetaFor(req.decide);
   const answerability = req.decide?.answerability;
-  const meta: HybridSearchMeta = decide || req.rerankMeta || answerability || req.relationalPlan || req.collapse
+  const operatorsMeta = req.operators ? safeOperatorsMeta(req.operators) : undefined;
+  const meta: HybridSearchMeta = decide || req.rerankMeta || answerability || req.relationalPlan || req.collapse || operatorsMeta
     ? {
         ...rawMeta, ...(decide ? { decide } : {}), ...(req.rerankMeta ? { rerank: req.rerankMeta } : {}),
         ...(answerability ? { answerability } : {}), ...(req.relationalPlan ? { relational_plan: req.relationalPlan } : {}),
-        ...(req.collapse ? { collapse: req.collapse } : {}),
+        ...(req.collapse ? { collapse: req.collapse } : {}), ...(operatorsMeta ? { operators: operatorsMeta } : {}),
       }
     : rawMeta;
   try {

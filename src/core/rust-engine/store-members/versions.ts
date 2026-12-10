@@ -1,0 +1,48 @@
+import type { PurgeVersionBodyQuery, PurgeVersionBodyRow } from '../../engine-sql/segmented-purge-writes.ts';
+/** Page version members (BrainEngine createVersion, getVersions). `revertToVersion` is not served: it reads pages through raw SQL. */
+import type { PageVersion, GetVersionsOpts, PageVersionRows } from '../../page-state/version-types.ts';
+import { toCreatedVersion, toVersion } from '../store-codec.ts';
+import { isAbortedTransaction, storeErrorCode } from '../store-errors.ts';
+import { refuseMember, storeCall, takeOptions, type StoreMember } from './common.ts';
+
+/**
+ * A segmented page is refused (the store answers `invalid_state` before it writes): PGLite versions it as a reference
+ * to its live body generation, which the Rust store does not keep. A transaction left rollback-only rejects with its
+ * own `invalid_state`, which passes through.
+ */
+export const createVersion: StoreMember<[slug: string, opts?: { sourceId?: string }], PageVersion> = async (brain, slug, opts) => {
+  const scope = takeOptions('createVersion', opts, ['sourceId']);
+  return toCreatedVersion(await storeCall({ member: 'createVersion', slug, sourceId: scope.sourceId as string | undefined },
+    () => brain.createVersion(slug, scope).catch((error: unknown) => {
+      if (storeErrorCode(error) === 'invalid_state' && !isAbortedTransaction(error)) refuseMember('createVersion', 'a segmented page');
+      throw error;
+    })));
+};
+
+export const getVersions: StoreMember<[slug: string, opts?: GetVersionsOpts<boolean>], PageVersionRows<boolean>> = async (brain, slug, opts) => {
+  const scope = takeOptions('getVersions', opts, ['sourceId', 'sourceIds', 'limit', 'includeBody']);
+  const rows: PageVersion[] = await storeCall({ member: 'getVersions', slug }, () => brain.getVersions(slug, scope));
+  return rows.map((row) => toVersion(row)) as PageVersionRows<boolean>;
+};
+
+function requireInteger(member: string, name: string, value: number): void {
+  if (!Number.isSafeInteger(value)) refuseMember(member, `a ${name} that is not an integer`);
+}
+
+export const readLatestVersionId: StoreMember<[pageId: number], number | null> = async (brain, pageId) => {
+  const member = 'readLatestVersionId';
+  requireInteger(member, 'page id', pageId);
+  return storeCall({ member }, () => brain.readLatestVersionId(pageId));
+};
+
+export const stampVersionChangeReason: StoreMember<[spec: { pageId: number; afterVersionId: number; reason: string }], number> = async (brain, spec) => {
+  const member = 'stampVersionChangeReason';
+  requireInteger(member, 'page id', spec.pageId);
+  requireInteger(member, 'version id', spec.afterVersionId);
+  if (typeof spec.reason !== 'string') refuseMember(member, 'a reason that is not text');
+  return storeCall({ member }, () => brain.stampVersionChangeReason({ pageId: spec.pageId, afterVersionId: spec.afterVersionId, reason: spec.reason }));
+};
+
+export const listPurgeVersionBodies: StoreMember<[query: PurgeVersionBodyQuery], PurgeVersionBodyRow[]> = async (brain, query) =>
+  storeCall({ member: 'listPurgeVersionBodies' }, () => brain.listPurgeVersionBodies({ sourceId: query.sourceId, pageIds: [...query.pageIds],
+    after: query.after, needle: query.needle, escaped: query.escaped }));

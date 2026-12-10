@@ -22,8 +22,9 @@
  *     write-through, fence writes, and delete-reconcile cannot find them.
  *
  *   - RELATIVE PATH (#7630): a set `local_path`, or with a null one a
- *     `sync.repo_path`, that is not absolute (a legacy "."). It names whatever
- *     directory gbrain runs from, and sync refuses it `sync_anchor_relative`.
+ *     `sync.repo_path`, that is not absolute on this host (a legacy ".", or a
+ *     path absolute only on another OS). Sync refuses it `sync_anchor_relative`
+ *     by the same predicate (`isHostAbsolutePath`).
  *
  * Everything else (no pages yet, resolvable repo fallback, deliberate
  * DB-only brain) reports ok. The repair for a genuinely broken pointer is
@@ -34,7 +35,7 @@
  * npm-squat-check.ts / pglite-leftovers-check.ts. The gathering wrapper
  * lives on the doctor surface (doctor/checks/default-source-path.ts).
  */
-import { posix, win32 } from 'path';
+import { isForeignAbsolutePath, isHostAbsolutePath } from './path-confine.ts';
 
 export interface DefaultSourcePathInput {
   /** The `default` sources row, or undefined when no such row exists. */
@@ -51,6 +52,8 @@ export interface DefaultSourcePathInput {
   collidingSourceId: string | null;
   /** Live default-source pages whose source_path also names a live page of collidingSourceId. */
   sharedPages?: number;
+  /** Managed persistence mode for colliding checkouts: true, false, or 'unknown' when the mode could not be read. */
+  managed?: boolean | 'unknown';
 }
 
 export interface DefaultSourcePathAssessment {
@@ -61,14 +64,24 @@ export interface DefaultSourcePathAssessment {
 export function assessDefaultSourcePath(
   input: DefaultSourcePathInput,
 ): DefaultSourcePathAssessment {
-  const { defaultSource, livePages, fileBackedPages, repoPath, repoPathIsDir, collidingSourceId, sharedPages = 0 } = input;
+  const { defaultSource, livePages, fileBackedPages, repoPath, repoPathIsDir, collidingSourceId, sharedPages = 0, managed = false } = input;
   if (!defaultSource) {
     // No `default` row at all is a different, more fundamental problem than
     // this check's scope — leave it to whatever check owns sources-table
     // integrity.
     return { status: 'skip', message: '' };
   }
-  if (defaultSource.local_path && !posix.isAbsolute(defaultSource.local_path) && !win32.isAbsolute(defaultSource.local_path)) {
+  if (defaultSource.local_path && isForeignAbsolutePath(defaultSource.local_path)) {
+    return {
+      status: 'warn',
+      message:
+        `default source local_path "${defaultSource.local_path}" is not an absolute path on this host (another host sharing this ` +
+        'brain may have set it), so sync here refuses it (sync_anchor_relative). If that host owns the brain, sync from there and ' +
+        'leave the path alone; otherwise ask the user which directory on this host holds the brain, then run ' +
+        '`gbrain sources set-path default <absolute-directory>`.',
+    };
+  }
+  if (defaultSource.local_path && !isHostAbsolutePath(defaultSource.local_path)) {
     return {
       status: 'warn',
       message:
@@ -84,7 +97,17 @@ export function assessDefaultSourcePath(
       message: `default source local_path is set: ${defaultSource.local_path}`,
     };
   }
-  if (repoPath && !posix.isAbsolute(repoPath) && !win32.isAbsolute(repoPath)) {
+  if (repoPath && isForeignAbsolutePath(repoPath)) {
+    return {
+      status: 'warn',
+      message:
+        `default source has no local_path and sync.repo_path "${repoPath}" is not an absolute path on this host (another host ` +
+        'sharing this brain may have set it), so default-source page writes here skip the repository and sync refuses it. If ' +
+        'that host owns the brain, sync from there and leave the path alone; otherwise ask the user which directory on this ' +
+        'host holds the brain, then run `gbrain sources set-path default <absolute-directory>`.',
+    };
+  }
+  if (repoPath && !isHostAbsolutePath(repoPath)) {
     return {
       status: 'warn',
       message:
@@ -106,6 +129,39 @@ export function assessDefaultSourcePath(
   }
   const rootResolvable = Boolean(repoPath) && repoPathIsDir;
   if (rootResolvable && collidingSourceId) {
+    const sharedNote = sharedPages > 0
+      ? ` ${sharedPages} default-source page(s) share a file path with a live "${collidingSourceId}" page: an earlier ` +
+        `write-through under another spelling of this path (a symlink, a trailing slash, a case or /private alias) or a shared checkout may have ` +
+        `written them into "${collidingSourceId}"'s tree, where its sync imported them as its own pages. Compare those files ` +
+        'with their default-source pages before deleting anything; nothing was changed.'
+      : '';
+    if (managed === 'unknown') {
+      return {
+        status: 'warn',
+        message:
+          `default source has local_path: null and sync.repo_path (${repoPath}) is, or lies inside, source ` +
+          `"${collidingSourceId}"'s own working tree for ${livePages} default-source page(s), and persistence mode could not be read. ` +
+          'Inspect read-only with `gbrain sources writer status --probe --json` before choosing a repair; nothing was changed.' +
+          sharedNote,
+      };
+    }
+    if (managed) {
+      return {
+        status: 'warn',
+        message:
+          `default source has local_path: null and sync.repo_path (${repoPath}) is, or lies inside, source ` +
+          `"${collidingSourceId}"'s own working tree: on a managed brain, managed persistence can materialize the ${livePages} default-source page(s) ` +
+          `into that checkout through the default writer binding, so a sync of "${collidingSourceId}" can import tracked files a second time. ` +
+          'On a managed brain `gbrain sources set-path default <path>` is a manifest-checked rebind that requires matching the current binding\'s manifest, so pointing it at an empty directory does not repair this. ' +
+          'Inspect read-only first (`gbrain sources writer status default --json` and ' +
+          `\`gbrain sources writer status ${collidingSourceId} --json\`). ` +
+          `For confirmed default-only folders that are not tracked by "${collidingSourceId}" (list default-source pages with \`gbrain list --source default --json\`), declaring them under storage.db_only in "${collidingSourceId}"'s gbrain.yml ` +
+          'and adding them to its .gitignore prevents future tracking and re-import; .gitignore alone does not untrack already-tracked files ' +
+          '(see docs/guides/shared-checkout-git.md#untrack for guarded dry-run untracking after declarations are committed). ' +
+          'Ask the user before moving, untracking, or deleting anything; nothing was changed.' +
+          sharedNote,
+      };
+    }
     return {
       status: 'warn',
       message:
@@ -114,12 +170,7 @@ export function assessDefaultSourcePath(
         `unscoped write-through for the ${livePages} default-source page(s), so \`gbrain put\`/` +
         '`gbrain capture` writes never reach disk. Fix with `gbrain sources set-path default <path>` ' +
         '(non-destructive pointer repair).' +
-        (sharedPages > 0
-          ? ` ${sharedPages} default-source page(s) share a file path with a live "${collidingSourceId}" page: an earlier ` +
-            `write-through under another spelling of this path (a symlink, a trailing slash, a case or /private alias) may have ` +
-            `written them into "${collidingSourceId}"'s tree, where its sync imported them as its own pages. Compare those files ` +
-            'with their default-source pages before deleting anything; nothing was changed.'
-          : ''),
+        sharedNote,
     };
   }
   if (rootResolvable) {

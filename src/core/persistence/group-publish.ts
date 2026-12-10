@@ -35,8 +35,10 @@
  */
 import { relative, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
+import { isBulkConfigExcludedKey } from '../config-snapshot.ts';
 import { OperationError } from '../ops/contract.ts';
-import { authorizeStoredRequest, storedAuthorizationReads } from './authority.ts';
+import { withoutReadDeadline } from '../read-deadline.ts';
+import { authorizeStoredRequest, sharedWriterRow, storedAuthorizationReads } from './authority.ts';
 import { hostIdFor } from './identity.ts';
 import { acquireWorktree, acquireWorktreeShared, getWorktreeBinding, guardOwnership, joinWorktreeLease, MANAGED_MODE_SQL } from './ownership.ts';
 import { isLockOpenFailure, type NativeLockHandle } from './native-lock.ts';
@@ -56,6 +58,7 @@ import { timePublicationStep } from './publication-timing.ts';
 import { assertUnboundPublication, classifyUnboundPage } from './unbound-source.ts';
 import { boundPublication, declarePublication, publicationLeaseMs, publicationTransaction, type PublicationBound } from './publication-deadline.ts';
 import { classifyMirrorPage, sourceMirrorReadOnly } from './mirror-read-only.ts';
+import { refreshExpectedHeadPinUnderLock } from './drift-classify.ts';
 import { commitThroughDoor, doorMarker, sourceCanonicalGit, strictChanged } from './git-door.ts';
 import { settleGroupCommitNotes } from './change-reason.ts';
 import { assertNoPrivateCommit, declareStrictPublication } from './git-declared.ts';
@@ -84,6 +87,7 @@ import { withScreeningPaths } from './screening-paths.ts';
 import { publicationBeliefOptions, withBeliefBatch } from '../belief/ledger.ts';
 import { markBeliefCommits } from '../belief/append.ts';
 import { PAGE_CHANGED_DURING_PREPARATION_MESSAGE } from './verb-errors.ts';
+import type { SourceStateOptions } from '../engine-sql/write-misc.ts';
 
 /** A `put_pages` or managed import group publishes at most this many pages per transaction, so one commit stays a few seconds long. */
 export const PAGE_BATCH_GROUP_MAX = 8;
@@ -101,7 +105,7 @@ export function singleWrite(row: Pick<WriteRequest, 'operation' | 'intent'>): bo
 /** Whether a prepared member can share a group transaction. */
 export function groupable(row: WriteRequest, prepared: PreparedMutation): boolean {
   if ((row.target_kind ?? 'page') !== 'page' || prepared.target === 'skill_bundle' || prepared.sourceExclusive || prepared.exclusiveSources?.length || prepared.afterEffects
-    || prepared.companions?.length) return false;
+    || prepared.prePageLockValidate || prepared.companions?.length) return false;
   if (syncMember(row)) return !prepared.file && typeof prepared.validate === 'function';
   // A streamed file (large-file.ts) is staged before its publication transaction, which only publishMutation does.
   if (isStreamedContent(prepared.file?.content)) return false;
@@ -139,19 +143,16 @@ const flat = (sql: string) => {
 };
 /**
  * Reads a group transaction repeats for every member and whose answer cannot
- * change before it commits: the source's local path (its source row is held
+ * change before it commits: the source's state (`readSourceState` unlocked; its source row is held
  * FOR SHARE by authorization, whose own reads `transactionMemo` answers) and
  * the owner's host binding (its worktree row is held FOR SHARE by the
  * ownership guard). Nothing in a page publication writes them.
  */
 const HOST_BINDING_SQL = 'SELECT h.local_path FROM persistence_host_bindings h JOIN persistence_worktrees w ON w.id=h.worktree_id AND w.owner_host_id=h.host_id WHERE w.id=$1::uuid';
-const STABLE_IN_GROUP = new Set([
-  'SELECT local_path FROM sources WHERE id=$1 AND incarnation=$2::uuid',
-  HOST_BINDING_SQL,
-]);
+const STABLE_IN_GROUP = new Set([HOST_BINDING_SQL]);
 /**
  * #6007: the group transaction seen through a per-transaction read snapshot.
- * The stable reads above and config values (`getConfig`, one consistent value
+ * The stable reads above (also asked through readOwnerHostBinding) and config values (`getConfig`, one consistent value
  * per key for every member) are answered once; every other call reaches the
  * transaction unchanged. It lives only for one group transaction, so nothing
  * survives a rollback.
@@ -163,10 +164,24 @@ function groupReads(tx: BrainEngine): BrainEngine {
     if (!value) { value = read(); reads.set(id, value); value.catch(() => reads.delete(id)); }
     return value;
   };
-  return new Proxy(tx, { get(target, key) {
+  return new Proxy(tx, { get(target, key, receiver) {
     if (key === 'executeRaw') return (sql: string, params?: unknown[], opts?: { signal?: AbortSignal }) =>
       STABLE_IN_GROUP.has(flat(sql)) ? once(JSON.stringify([flat(sql), params ?? null]), () => target.executeRaw(sql, params, opts)) : target.executeRaw(sql, params, opts);
+    // The typed owner-binding read (the effect journal's Git target) shares the HOST_BINDING_SQL answer, so the group
+    // reads the binding once whichever way it is asked first.
+    if (key === 'readOwnerHostBinding') return (worktreeId: string) =>
+      once<{ local_path: string | null }[]>(JSON.stringify([flat(HOST_BINDING_SQL), [worktreeId]]),
+        () => target.readOwnerHostBinding(worktreeId).then(path => path === null ? [] : [{ local_path: path }]))
+        .then(rows => rows[0]?.local_path ?? null);
+    // The publication journal's owner path (effect-journal.ts's Git target) is that same read: answered from the shared
+    // HOST_BINDING_SQL answer as the raw statement it replaced was, not sent again on the store's own handle.
+    if (key === 'publicationJournalStore') return async () => {
+      const store = await target.publicationJournalStore();
+      return { ...store, ownerPath: (worktreeId: string) => (receiver as BrainEngine).readOwnerHostBinding(worktreeId) };
+    };
     if (key === 'getConfig') return (name: string) => once(`config:${name}`, () => target.getConfig(name));
+    if (key === 'readSourceState') return (sourceId: string, opts?: SourceStateOptions) =>
+      opts?.lock ? target.readSourceState(sourceId, opts) : once(JSON.stringify([key, sourceId]), () => target.readSourceState(sourceId));
     const value = Reflect.get(target, key, target);
     return typeof value === 'function' ? value.bind(target) : value;
   } });
@@ -175,21 +190,21 @@ function groupReads(tx: BrainEngine): BrainEngine {
 /**
  * #5984: reads a claimed group's preparation repeats for every member and that
  * publication checks again inside the group transaction (the local writer, the
- * source binding and root, the coordinator switch, the shared skill packs), plus
- * the source's own row. Plain reads only; a locking read is never answered here.
+ * source root, the coordinator switch, the shared skill packs, still raw in
+ * knowledge-guard.ts); the source's own row (`getSource`, `readSourceState`)
+ * and its worktree binding (`getWorktreeBinding`) are typed reads, below.
+ * Plain reads only; a locking read is never answered here.
  */
 const STABLE_IN_PREPARATION = new Set([
   'SELECT lane,revoked_at,grant_ceiling FROM persistence_local_writers WHERE id=$1::uuid',
-  'SELECT s.source_id,s.source_incarnation,s.worktree_id,s.relative_path, s.topology_generation::text AS topology_generation,w.owner_host_id,w.owner_epoch::text AS owner_epoch,w.state, h.local_path,h.coordination_path FROM persistence_source_bindings s JOIN persistence_worktrees w ON w.id=s.worktree_id LEFT JOIN persistence_host_bindings h ON h.worktree_id=w.id AND h.host_id=$2::uuid WHERE s.source_id=$1',
   'SELECT local_path FROM sources WHERE id=$1',
   MANAGED_MODE_SQL,
   "SELECT to_regclass('shared_skill_packs') IS NOT NULL AS present",
   'SELECT p.source_id,p.source_incarnation,s.local_path AS source_root, h.local_path AS worktree_root,b.relative_path FROM shared_skill_packs p JOIN sources s ON s.id=p.source_id AND s.incarnation=p.source_incarnation LEFT JOIN persistence_source_bindings b ON b.source_id=p.source_id AND b.source_incarnation=p.source_incarnation LEFT JOIN persistence_host_bindings h ON h.worktree_id=b.worktree_id AND h.host_id=$1::uuid',
-  'SELECT id, name, local_path, last_commit, last_sync_at, config, created_at, contextual_retrieval_mode, trust_frontmatter_overrides FROM sources WHERE id = $1',
 ]);
 /**
  * #5984: the engine a claimed group's members are prepared with. The reads
- * above and config values (`getConfig`, `getAllConfig`) are answered once for
+ * above, source rows (`getSource`) and config values (`getConfig`, `getAllConfig`) are answered once for
  * the whole preparation, as if every member were prepared at the same moment;
  * publication re-checks what it relies on under its locks. It lives only for
  * one group's preparation; a failed read is not kept. `also` adds plain reads a
@@ -207,13 +222,20 @@ export function preparationReads(engine: BrainEngine, imports?: ImportGroupReads
   };
   return new Proxy(engine, { get(target, key) {
     // A shared read takes no member's signal: a caller's own signal bypasses the memo, and (#6278) a bounded preparation read
-    // (`timeoutMs`, whose signal only covers its connection wait) is answered once with the member's bound and signal dropped.
+    // (`timeoutMs`, ended by its bound or its signal) is answered once with the member's bound and signal dropped.
     if (key === 'executeRaw') return (sql: string, params?: unknown[], opts?: { signal?: AbortSignal; timeoutMs?: number }) =>
       stable.has(flat(sql)) && (!opts?.signal || opts.timeoutMs !== undefined)
         ? once(JSON.stringify([flat(sql), params ?? null]), () => target.executeRaw(sql, params)) : target.executeRaw(sql, params, opts);
     // GBRA-75 wave 10: every config key a member reads comes from one config read for the group (the same value per key).
-    if (key === 'getConfig') return (name: string) => once('config:*', () => target.getAllConfig()).then(all => Object.hasOwn(all, name) ? all[name]! : null);
+    // Keys excluded from bulk config reads (archive ledgers) fall through live so single-key reads never see a false null.
+    if (key === 'getConfig') return (name: string, opts?: { timeoutMs?: number }) => isBulkConfigExcludedKey(name)
+      ? target.getConfig(name, opts)
+      : once('config:*', () => target.getAllConfig()).then(all => Object.hasOwn(all, name) ? all[name]! : null);
+    // The authorization's plain writer read (once LOCAL_WRITER_SQL above, now the typed member), once for the group.
+    if (key === 'readLocalWriterRow') return sharedWriterRow(target, reads, once);
     if (key === 'getAllConfig') return () => once('config:*', () => target.getAllConfig()).then(all => ({ ...all }));
+    // The source row (contextual retrieval policy) is one read per source for the group, taking no member's deadline or signal.
+    if (key === 'getSource') return (sourceId: string) => once(`source:${sourceId}`, () => withoutReadDeadline(() => target.getSource(sourceId)));
     if (imports && key === 'readPageSnapshot') return (slug: string, opts?: Parameters<BrainEngine['readPageSnapshot']>[1]) =>
       imports.snapshot(slug, opts) ?? target.readPageSnapshot(slug, opts);
     if (imports && key === 'findDuplicatePage') return (sourceId: string, opts: Parameters<NonNullable<BrainEngine['findDuplicatePage']>>[1]) => imports.findDuplicate(sourceId, opts);
@@ -305,6 +327,7 @@ export async function publishGroup(engine: BrainEngine, rows: WriteRequest[], pr
       if (member.record.staging?.before) return none;
       // A file that moved since preparation takes the single path, which decides between reprepare and refusal.
       if (file.expectedBeforeHash !== undefined && member.record.beforeHash !== file.expectedBeforeHash) return none;
+      if (file.expectedHeadPin && !(await refreshExpectedHeadPinUnderLock(file)).ok) return none;
       files.set(i, member);
     }
     // G2 (git-door.ts): a strict source's members are committed together before the transaction commits.
@@ -420,7 +443,7 @@ export async function publishGroup(engine: BrainEngine, rows: WriteRequest[], pr
       if (strict && recorded.size) {
         // GBRA-217: notes are settled after every member applied, so a member a later one made private carries no reason.
         const notes = await settleGroupCommitNotes(tx, [...recorded.keys()].map(i => ({ row: rows[i]!, note: prepared[i]!.file?.commit, outcome: outcomes[i]! })));
-        const commit = await commitThroughDoor(binding.local_path!, [...recorded].map(([i, member], n) => ({ path: member.record.path, planned: member.record.afterHash, note: notes[n] })), lane || joined ? undefined : lock,
+        const commit = await commitThroughDoor(binding.local_path!, [...recorded].map(([i, member], n) => ({ path: member.record.path, planned: member.record.afterHash, note: notes[n], ...(prepared[i]!.file?.expectedHeadPin ? { expectedHeadPin: prepared[i]!.file!.expectedHeadPin } : {}) })), lane || joined ? undefined : lock,
           paths => {
             for (const [i, member] of recorded) {
               const rel = relative(binding.local_path!, member.record.path).split(sep).join('/');
@@ -498,14 +521,14 @@ function seam(name: PublicationBoundary, row: WriteRequest): Promise<void> {
  * another worker now holds is returned as it stands.
  */
 export async function publishSingleWrite(engine: BrainEngine, row: WriteRequest, prepared: PreparedMutation, hostId = hostIdFor(engine), hooks: GroupHooks = {},
-  transaction?: TransactionRunner): Promise<WriteRequest> {
+  transaction?: TransactionRunner, clock?: ClaimPhaseClock): Promise<WriteRequest> {
   const single: PublicationHooks = hooks.projectionPending ? { projectionPending: hooks.projectionPending } : {};
   // PR B: a write deferred behind a refresh takes the plain path, whose refresh-change check runs before anything publishes;
   // GST-1623: so does one held for an import, whose check for a later write that committed first runs there too.
   if (engine.kind !== 'postgres' || row.deferred_refresh_id || row.deferred_import_from != null || !singleWrite(row) || !groupable(row, prepared) || !await writeSwitchOn(engine, 'single_write_group').catch(() => true)) {
-    return publishMutation(engine, row, prepared, hostId, single);
+    return publishMutation(engine, row, prepared, hostId, single, clock);
   }
-  try { assertMutationProtocol(row); } catch { return publishMutation(engine, row, prepared, hostId, single); }
+  try { assertMutationProtocol(row); } catch { return publishMutation(engine, row, prepared, hostId, single, clock); }
   const result = await publishGroup(engine, [row], [prepared], hostId, hooks, null, transaction);
   if (result.done) return result.done[0]!;
   let current = await getWriteRequestById(engine, row.id);
@@ -515,7 +538,7 @@ export async function publishSingleWrite(engine: BrainEngine, row: WriteRequest,
     current = reclaimed;
   } else if (!current || current.execution_token !== row.execution_token) return current ?? row;
   if (current.state !== 'running' || current.recovery) return current;
-  return publishMutation(engine, current, prepared, hostId, single);
+  return publishMutation(engine, current, prepared, hostId, single, clock);
 }
 
 /** A group publication: its committed receipts, or why it did not commit and, for a member's own refusal, which member. */
@@ -568,12 +591,12 @@ async function laneFallback(engine: BrainEngine, rows: WriteRequest[], reason: G
  * member's claim already went back (a file restoration): the members still held are released behind it. False when the member is no longer this pass's to settle (its claim moved, or a recovery
  * record holds it).
  */
-async function settleCulprit(engine: BrainEngine, rows: WriteRequest[], culprit: NonNullable<GroupPublication['culprit']>, run: GroupExecution): Promise<'settled' | 'requeued' | false> {
+async function settleCulprit(engine: BrainEngine, rows: WriteRequest[], culprit: NonNullable<GroupPublication['culprit']>, run: GroupExecution, clock?: ClaimPhaseClock): Promise<'settled' | 'requeued' | false> {
   const row = rows[culprit.index];
   if (!row || !syncMember(row) || (culprit.error as { code?: string }).code === 'unexpected_file_bytes') return false;
   const current = await getWriteRequestById(engine, row.id);
   if (!current || current.state !== 'running' || current.execution_token !== row.execution_token || current.recovery) return false;
-  const done = await finishUnpublishedFailure(engine, current, culprit.error, 'publication');
+  const done = await finishUnpublishedFailure(engine, current, culprit.error, 'publication', clock);
   run.settled(done);
   const others: Array<{ other: WriteRequest; held: boolean }> = [];
   for (const other of rows) {
@@ -742,7 +765,7 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
           // The member's signal reaches its preparer through its clock (enterClaimStep), never as a blanket statement signal: see the memo rule.
           const prep = startPreparation(async signal => {
             signal.addEventListener('abort', () => cancels[offset]!.abort(signal.reason), { once: true });
-            await faultPoint('consumer:preparing', { requestId: row.request_id, writeId: row.id, sourceId: row.source_id, operation: row.operation, signal });
+            await faultPoint('consumer:preparing', { requestId: row.request_id, writeId: row.id, sourceId: row.source_id, operation: row.operation, signal, clock: clocks[i] });
             return run.prepare(row, reads, undefined, clocks[i]);
           }, budget, { onDeadline: () => {
             if (!ordered) return;
@@ -801,10 +824,19 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
       if (released.has(row.id) || (requeuedAt === null || !ordered) && !(outcome && 'error' in outcome)) continue;
       held.delete(row.id); released.add(row.id);
       if (requeuedAt !== null && ordered) { await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); continue; }
-      const done = await finishUnpublishedFailure(engine, row, (outcome as { error: unknown }).error, 'preparation');
-      run.settled(done);
-      if (['conflict', 'failed', 'cancelled'].includes(done.state)) progressed = true;
-      else requeuedAt ??= i;
+      const memberLease = startClaimLease(
+        async signal => (await renewGroupClaims(engine, [row], 30_000, signal, [stampOf(i)])).size === 1,
+        run.lease ?? DEFAULT_CLAIM_LEASE_TIMING,
+      );
+      try {
+        const done = await finishUnpublishedFailure(engine, row, (outcome as { error: unknown }).error, 'preparation', clocks[i]);
+        run.settled(done);
+        if (['conflict', 'failed', 'cancelled'].includes(done.state)) progressed = true;
+        else requeuedAt ??= i;
+      } finally {
+        const memberRenewal = memberLease.end();
+        if (memberRenewal) run.leftRunning?.(memberRenewal, false);
+      }
     }
     for (const clock of clocks) if (clock) enterClaimPhase(clock, 'publishing');
     enterClaimPhase(groupClock, 'publishing');
@@ -837,7 +869,7 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
         if (run.lane && publishRows.length < rows.length) run.lane.begun.delete(publishRows.at(-1)!.request_id);
         if (result.done) { for (const row of result.done) run.settled(row); return true; }
         requeued = new Set(result.requeued);
-        const culprit = run.lane && result.culprit ? await settleCulprit(engine, publishRows, result.culprit, run) : false;
+        const culprit = run.lane && result.culprit ? await settleCulprit(engine, publishRows, result.culprit, run, clocks[publishing[result.culprit.index]?.i ?? -1]) : false;
         if (culprit === 'requeued') return true;
         if (culprit === 'settled') {
           progressed = true;
@@ -867,7 +899,7 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
       const p = prepared[i]!;
       // #6278: a member aborted by our own cancellation (never a deadline here) is released, not failed.
       if ('released' in p) { await releaseUnpublishedClaim(engine, row, p.released === 'claim_lost' ? 'claim_lost' : 'group_member_waiting'); if (ordered) release = true; continue; }
-      const done = await bounded(() => publishMutation(engine, row, (p as { ok: PreparedMutation }).ok, run.hostId));
+      const done = await bounded(() => publishMutation(engine, row, (p as { ok: PreparedMutation }).ok, run.hostId, {}, clocks[i]));
       run.settled(done);
       if (['committed', 'conflict', 'failed', 'cancelled'].includes(done.state)) progressed = true;
       else release = true;

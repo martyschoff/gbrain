@@ -13,6 +13,7 @@
  * and the pipeline is untouched.
  */
 import type { SearchResult } from '../../types.ts';
+import { rethrowCapabilityRefusal } from '../../engine-capability-refusal.ts';
 import type { HybridRequest } from './request.ts';
 import type { RerankerOpts } from '../rerank.ts';
 import { type AliasHopLookup, aliasHopCanonicals, isExcludedIdentity, lookupAliasHop } from '../alias-hop.ts';
@@ -27,6 +28,7 @@ import {
 } from '../crag.ts';
 import type { TrustTier } from '../../trust/tier.ts';
 import { stampPageTrust } from '../../eligibility/stamp.ts';
+import { filterExcludedRows } from '../query-operators.ts';
 
 /** `meta.rerank_gate`: what the gate decided for this request (present only when the gate is not `off`). */
 export interface RerankGateMeta {
@@ -58,9 +60,12 @@ export interface IdentityLookups {
 export async function readIdentityLookups(req: HybridRequest, exactLookupOpts: ExactLookupOpts): Promise<IdentityLookups> {
   const [alias, exactHits] = await Promise.all([
     lookupAliasHop(req.engine, req.query, req.aliasHopOpts),
-    structuralExactLookup(req.engine, req.query, exactLookupOpts).catch(() => [] as SearchResult[]),
+    structuralExactLookup(req.engine, req.query, exactLookupOpts).catch((err: unknown) => {
+      rethrowCapabilityRefusal(err);
+      return [] as SearchResult[];
+    }),
   ]);
-  return { alias, exactHits };
+  return { alias, exactHits: filterExcludedRows(exactHits, req.operators) };
 }
 
 /** True when the opt-in single-token alias hop has a candidate it would move (full-query alias absent). */

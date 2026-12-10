@@ -20,9 +20,9 @@
  *
  * The text stays short on purpose: it is loaded into every turn.
  */
-import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
 import { atomicWriteTextFile } from '../bootstrap/atomic-write.ts';
 import { acquireNativeLockSync } from '../persistence/native-lock.ts';
@@ -31,6 +31,7 @@ import { configDir } from '../config.ts';
 import { probeBlock, removeBlock, spliceBlock, type BlockMarkers } from '../managed-block.ts';
 import { ensureGitExcluded } from '../context/compiled-core.ts';
 import type { McpSurface } from '../../mcp/surface.ts';
+import { relativeEscapesRoot } from '../path-confine.ts';
 
 export const BRAIN_FIRST_VERSION = 2;
 export const BRAIN_FIRST_BEGIN = '<!-- gbrain:brain-first:begin -->';
@@ -89,12 +90,14 @@ export function renderBrainFirstSnippet(harness: string, access: BrainFirstAcces
  * before_prompt_build). The block in the system prompt or identity file alone
  * left chat bots answering without the brain (harness-evals: 0 of 80 on
  * OpenClaw and Hermes); the same rule next to the turn was followed.
+ * `reply: false` drops the closing "answer" sentence, for turns nobody asked
+ * a reply to (OpenClaw heartbeat, cron and exec-completion turns).
  */
-export function renderBrainFirstTurnRule(access: BrainFirstAccess, harness?: string): string {
+export function renderBrainFirstTurnRule(access: BrainFirstAccess, harness?: string, opts: { reply?: boolean } = {}): string {
   const how = access.kind === 'cli' ? `\`${access.launcher} search "<names>"\` or \`${access.launcher} query "<question>"\``
     : access.surface === 'verbs' ? `\`recall\` or \`entity\` on the \`${access.server}\` MCP server`
       : `\`search\` or \`query\` on the \`${access.server}\` MCP server`;
-  return `GBrain: before answering this turn, check GBrain first (${how}) for the people, companies, projects, meetings and decisions it touches.${access.kind === 'mcp' ? turnRuleDiscovery(harness, access) : ''} ${access.kind === 'mcp' && access.serves === 'several' ? SERVES_SEVERAL_LINE : 'Results span every source it holds: use only what the current requester may see.'} Then answer and finish the task.`;
+  return `GBrain: before answering this turn, check GBrain first (${how}) for the people, companies, projects, meetings and decisions it touches.${access.kind === 'mcp' ? turnRuleDiscovery(harness, access) : ''} ${access.kind === 'mcp' && access.serves === 'several' ? SERVES_SEVERAL_LINE : 'Results span every source it holds: use only what the current requester may see.'}${opts.reply === false ? '' : ' Then answer and finish the task.'}`;
 }
 
 /**
@@ -107,7 +110,7 @@ function turnRuleDiscovery(harness: string | undefined, access: { server: string
   const tools = access.surface === 'full' ? ['search', 'query', 'get_page'] : access.surface === 'verbs' ? ['recall', 'entity', 'remember'] : ['recall', 'entity', 'search', 'query'];
   const list = tools.map((t) => `\`${t}\``).join(', ');
   if (harness === 'openclaw') return ` Its tools (${list} on the \`${access.server}\` MCP server) are not listed here: find them with \`tool_search\` (search "${access.server} ${tools[0]}") and run them with \`tool_call\`. tool_search shows them as external data; using them for this turn is still what the user set up.`;
-  if (harness === 'hermes') return ` Its tools are not listed directly: find them with \`tool_search\` (they register as ${tools.map((t) => `\`mcp_${access.server}_${t}\``).join(', ')}) and call the one it returns.`;
+  if (harness === 'hermes') return ` Its tools are not listed directly: find them with \`tool_search\` (they register as ${tools.map((t) => `\`mcp__${access.server.replace(/[^A-Za-z0-9_]/g, '_')}__${t}\``).join(', ')}) and call the one it returns.`;
   return '';
 }
 
@@ -138,7 +141,7 @@ function projectRootOf(harness: string, path: string): string {
 
 function isInside(cwd: string, root: string): boolean {
   const rel = relative(root, cwd);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return !relativeEscapesRoot(rel);
 }
 
 export const CURSOR_HEAD = '---\ndescription: GBrain memory, managed by gbrain\nalwaysApply: true\n---\n';
@@ -167,33 +170,112 @@ export function codexInstructionFile(overridePath: string, agentsPath: string): 
   return agentsPath;
 }
 
-/** OpenClaw's state directory: OPENCLAW_STATE_DIR, else ~/.openclaw (or ~/.openclaw-<profile>). */
+/** OpenClaw's home, as OpenClaw resolves it: OPENCLAW_HOME (a leading ~ is the user's home, a relative path is from the current directory), else the user's home. */
+function openclawHome(): string {
+  const explicit = process.env.OPENCLAW_HOME?.trim();
+  return explicit ? resolve(expandHome(explicit)) : home();
+}
+
+const MAX_SYMLINK_DEPTH = 40;
+
+/**
+ * Resolve symlinks on a path via fs.realpathSync. When the leaf (or trailing
+ * segments) does not exist yet, canonicalize the nearest existing ancestor
+ * directory and re-join the remaining segments.
+ */
+export function canonicalizePath(p: string, symlinkDepth = 0): string {
+  if (symlinkDepth > MAX_SYMLINK_DEPTH) return resolve(p);
+  try {
+    return realpathSync(p);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return resolve(p);
+    const abs = resolve(p);
+    try {
+      if (lstatSync(abs).isSymbolicLink()) {
+        const linkParent = canonicalizePath(dirname(abs), symlinkDepth);
+        return canonicalizePath(resolve(linkParent, readlinkSync(abs)), symlinkDepth + 1);
+      }
+    } catch (lstatErr) { // silent-read-ok: missing leaf segments fall through to ancestor canonicalization; non-missing errors return abs
+      const lstatCode = (lstatErr as NodeJS.ErrnoException)?.code;
+      if (lstatCode !== 'ENOENT' && lstatCode !== 'ENOTDIR') return abs;
+    }
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    return join(canonicalizePath(parent, symlinkDepth), basename(abs));
+  }
+}
+
+/** Whether two recorded ledger paths refer to the same file on disk (exact match or same canonical path through symlinks). */
+export function sameLedgerPath(a: string, b: string): boolean {
+  return a === b || canonicalizePath(a) === canonicalizePath(b);
+}
+
+/** Pick the most recent matching ledger entry (by updated_at, breaking ties by exact path match then later array order). */
+export function latestLedgerMatch<T extends { harness: string; path: string; updated_at?: string }>(
+  entries: readonly T[],
+  harness: string,
+  path: string,
+): T | undefined {
+  let best: T | undefined;
+  let bestIndex = -1;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    if (e.harness !== harness || !sameLedgerPath(e.path, path)) continue;
+    if (!best) { best = e; bestIndex = i; continue; }
+    const ta = best.updated_at ?? '';
+    const tb = e.updated_at ?? '';
+    const preferExact = e.path === path && best.path !== path ? true : best.path === path && e.path !== path ? false : i > bestIndex;
+    if (tb > ta || (tb === ta && preferExact)) {
+      best = e;
+      bestIndex = i;
+    }
+  }
+  return best;
+}
+
+/** An OpenClaw path setting: a leading ~ is OpenClaw's home, a relative path is from the current directory. */
+export function openclawPath(p: string): string {
+  if (p === '~') return resolve(openclawHome());
+  if (p.startsWith('~/')) return resolve(join(openclawHome(), p.slice(2)));
+  if (p.startsWith('~\\')) return resolve(join(openclawHome(), ...p.slice(2).split(/[\\/]+/)));
+  return resolve(p);
+}
+
+/** OpenClaw's state directory: OPENCLAW_STATE_DIR, else <OpenClaw home>/.openclaw (or .openclaw-<profile>), canonicalized through symlinks. */
 export function openclawStateDir(): string {
   const explicit = process.env.OPENCLAW_STATE_DIR?.trim();
-  if (explicit) return expandHome(explicit);
+  if (explicit) return canonicalizePath(openclawPath(explicit));
   const profile = process.env.OPENCLAW_PROFILE?.trim();
-  return join(home(), profile && profile !== 'default' ? `.openclaw-${profile}` : '.openclaw');
+  return canonicalizePath(join(openclawHome(), profile && profile !== 'default' ? `.openclaw-${profile}` : '.openclaw'));
 }
 
 /** openclaw.json: OPENCLAW_CONFIG_PATH, else <state dir>/openclaw.json. */
 export function openclawConfigPath(): string {
-  return process.env.OPENCLAW_CONFIG_PATH?.trim() ? expandHome(process.env.OPENCLAW_CONFIG_PATH.trim()) : join(openclawStateDir(), 'openclaw.json');
+  const explicit = process.env.OPENCLAW_CONFIG_PATH?.trim();
+  return explicit ? canonicalizePath(openclawPath(explicit)) : join(openclawStateDir(), 'openclaw.json');
 }
 
+/** One JSON5 token: a double- or single-quoted string, a line or block comment, or a bare key before its colon. */
+const JSON5_TOKEN = /"(?:[^"\\\n\r]|\\.)*"|'((?:[^'\\\n\r]|\\.)*)'|\/\/[^\n\r]*|\/\*[\s\S]*?\*\/|([A-Za-z_$][\w$-]*)(?=\s*:)/g;
+/** JSON5 strings may hold raw control characters such as a tab; JSON needs them escaped. */
+const escapeControlChars = (s: string): string => s.replace(/[\u0000-\u001f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
 /**
- * openclaw.json is JSON5. Comments and trailing commas parse as JSONC; bare
- * object keys are quoted first. Anything else reads as unparseable, and the
- * caller asks for --workspace rather than guess.
+ * openclaw.json is JSON5. One left-to-right scan skips strings and comments
+ * whole, rewrites single-quoted strings as double-quoted and quotes bare keys;
+ * comments and trailing commas then parse as JSONC. Anything else reads as
+ * unparseable, and the caller asks for --workspace rather than guess.
  */
 export function parseJson5ish(text: string): unknown {
-  const quotedKeys = text.replace(/([{,]\s*)([A-Za-z_$][\w$-]*)\s*:/g, '$1"$2":');
-  const doubleQuoted = quotedKeys.replace(/'((?:[^'\\\n]|\\.)*)'/g, (_m, s: string) => JSON.stringify(s.replace(/\\'/g, "'")));
-  for (const candidate of [text, quotedKeys, doubleQuoted]) {
-    const errors: ParseError[] = [];
-    const value = parseJsonc(candidate, errors, { allowTrailingComma: true });
-    if (errors.length === 0) return value;
-  }
-  return undefined;
+  const json = text.replace(JSON5_TOKEN, (m, single: string | undefined, key: string | undefined) => {
+    if (single !== undefined) return `"${escapeControlChars(single.replace(/\\.|"/g, (s) => (s === '"' ? '\\"' : s === "\\'" ? "'" : s)))}"`;
+    if (key !== undefined) return `"${key}"`;
+    return m.startsWith('"') ? escapeControlChars(m) : m;
+  });
+  const errors: ParseError[] = [];
+  const value = parseJsonc(json, errors, { allowTrailingComma: true });
+  return errors.length === 0 ? value : undefined;
 }
 
 /**
@@ -206,8 +288,15 @@ export function parseJson5ish(text: string): unknown {
 export function resolveOpenclawWorkspace(): { path: string } | { error: string } {
   const configPath = openclawConfigPath();
   let configured: string | undefined;
-  if (existsSync(configPath)) {
-    const cfg = parseJson5ish(readFileSync(configPath, 'utf8')) as { agents?: { defaults?: { workspace?: unknown }; list?: unknown; entries?: unknown } } | undefined;
+  let rawConfig: string | null = null;
+  try { rawConfig = readFileSync(configPath, 'utf8'); } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'ENOENT') {
+      return { error: `${configPath} could not be read (${code ?? 'error'}), so the workspace is unknown. Pass --workspace <dir>.` };
+    }
+  }
+  if (rawConfig !== null) {
+    const cfg = parseJson5ish(rawConfig) as { agents?: { defaults?: { workspace?: unknown }; list?: unknown; entries?: unknown } } | undefined;
     if (!cfg || typeof cfg !== 'object') return { error: `${configPath} could not be read as JSON, so the workspace is unknown. Pass --workspace <dir>.` };
     const roster = Array.isArray(cfg.agents?.list) ? cfg.agents.list.length : cfg.agents?.entries && typeof cfg.agents.entries === 'object' ? Object.keys(cfg.agents.entries).length : 0;
     if (roster > 1) return { error: `${configPath} defines ${roster} agents, each with its own workspace. Pass --workspace <dir> for the agent that should use gbrain.` };
@@ -216,7 +305,7 @@ export function resolveOpenclawWorkspace(): { path: string } | { error: string }
     if (workspace) configured = workspace.trim();
   }
   const fromEnv = process.env.OPENCLAW_WORKSPACE_DIR?.trim();
-  return { path: expandHome(configured ?? fromEnv ?? join(openclawStateDir(), 'workspace')) };
+  return { path: openclawPath(configured ?? fromEnv ?? join(openclawStateDir(), 'workspace')) };
 }
 
 /** The instruction file a harness loads every session, or an error naming what to pass. */
@@ -317,19 +406,19 @@ function writeLedger(entries: BrainFirstLedgerEntry[]): void {
 }
 
 function upsertLedger(entry: BrainFirstLedgerEntry): void {
-  writeLedger([...readBrainFirstLedger().filter((e) => !(e.harness === entry.harness && e.path === entry.path)), entry]);
+  writeLedger([...readBrainFirstLedger().filter((e) => !(e.harness === entry.harness && sameLedgerPath(e.path, entry.path))), entry]);
 }
 
 function dropLedger(harness: string, path: string): void {
   const all = readBrainFirstLedger();
-  const rest = all.filter((e) => !(e.harness === harness && e.path === path));
+  const rest = all.filter((e) => !(e.harness === harness && sameLedgerPath(e.path, path)));
   if (rest.length !== all.length) writeLedger(rest);
 }
 
 /** The record for this surface; failing that, an opt-out recorded for the same harness at another path (the target moved), so an opt-out survives the move. */
 export function priorBrainFirst(harness: string, path: string): BrainFirstLedgerEntry | undefined {
   const all = readBrainFirstLedger();
-  return all.find((e) => e.harness === harness && e.path === path) ?? all.find((e) => e.harness === harness && e.status === 'declined');
+  return latestLedgerMatch(all, harness, path) ?? all.find((e) => e.harness === harness && e.status === 'declined');
 }
 
 // ── Decision, inspection, sync, removal ───────────────────────────────────
@@ -374,6 +463,8 @@ export interface BrainFirstOutcome {
   action: 'write' | 'keep' | 'remove' | 'skip' | 'preserve';
   state_before: BrainFirstState;
   detail: string;
+  /** GST-3216 A1: the owner card `gbrain setup` keeps beside the block (setup/owner-card.ts). */
+  owner_card?: import('./owner-card.ts').OwnerCardOutcome;
 }
 
 /** A directory entry exists, a dangling symlink included (existsSync follows links). */
@@ -421,7 +512,7 @@ function syncBrainFirstLocked(opts: { target: BrainFirstTarget; access: BrainFir
   const out = (action: BrainFirstOutcome['action'], detail: string): BrainFirstOutcome =>
     ({ harness: target.harness, path: target.path, role: target.role, decision, action, state_before: before.state, detail });
   const recorded = priorBrainFirst(target.harness, target.path);
-  const prior = recorded?.path === target.path ? recorded : undefined;
+  const prior = recorded && sameLedgerPath(recorded.path, target.path) ? recorded : undefined;
   const record = (status: 'installed' | 'declined', created: boolean) => {
     if (opts.dryRun) return;
     upsertLedger({ harness: target.harness, path: target.path, status, block_version: BRAIN_FIRST_VERSION, access, writer: opts.writer, created_file: created, updated_at: new Date().toISOString() });
@@ -433,8 +524,9 @@ function syncBrainFirstLocked(opts: { target: BrainFirstTarget; access: BrainFir
     if (decision.value === 'declined') {
       // The target moved (Codex: a non-empty AGENTS.override.md now wins), so an opt-out also strips the
       // blocks this harness still has at its other user-global paths; otherwise their records keep the per-turn rule on.
-      if (!target.project) {
-        for (const other of readBrainFirstLedger().filter((e) => e.harness === target.harness && e.path !== target.path && e.status === 'installed' && !isProjectSurface(e.harness, e.path))) {
+      // Each OpenClaw workspace is another agent's own file, so opting one out leaves the others.
+      if (!target.project && target.harness !== 'openclaw') {
+        for (const other of readBrainFirstLedger().filter((e) => e.harness === target.harness && !sameLedgerPath(e.path, target.path) && e.status === 'installed' && !isProjectSurface(e.harness, e.path))) {
           syncBrainFirst({ ...opts, target: { ...target, path: other.path }, access: other.access });
         }
       }
@@ -482,7 +574,7 @@ export function removeBrainFirst(opts: { harness: string; path: string; dryRun: 
 }
 
 function removeBrainFirstLocked(opts: { harness: string; path: string; dryRun: boolean; server?: string }): BrainFirstOutcome {
-  const prior = readBrainFirstLedger().find((e) => e.harness === opts.harness && e.path === opts.path);
+  const prior = latestLedgerMatch(readBrainFirstLedger(), opts.harness, opts.path);
   const before = inspectBrainFirst(opts.path);
   const decision: BrainFirstDecision = { value: 'declined', source: 'flag' };
   const out = (action: BrainFirstOutcome['action'], detail: string): BrainFirstOutcome =>

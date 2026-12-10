@@ -25,6 +25,7 @@ import { gbrainPath } from './config.ts';
 import { isMissingSchemaObject } from './utils.ts';
 import { deleteSourceRow, EXPIRED_ARCHIVE_SQL, UNVERIFIED_ARCHIVE_SQL, unverifiedArchiveReason } from './source-delete.ts';
 import { ItemRun } from './item-failure.ts';
+import { OperationError } from './ops/contract.ts';
 import { cliRenderContext, renderAction, type RenderedAction } from './agent-output.ts';
 
 // ── Types ───────────────────────────────────────────────────
@@ -488,29 +489,35 @@ async function unverifiedArchives(engine: BrainEngine): Promise<PurgeExpiredResu
 
 export async function purgeExpiredSources(
   engine: BrainEngine,
+  opts?: { dryRun?: boolean },
 ): Promise<PurgeExpiredResult> {
   if(await managedPersistenceEnabled(engine)){
     const {runManagedSourceLifecycle}=await import('./persistence/source-lifecycle.ts');
     const candidates=await engine.executeRaw<{id:string;incarnation:string}>(`SELECT id,incarnation FROM sources WHERE ${EXPIRED_ARCHIVE_SQL} ORDER BY id`);
     const result:PurgeExpiredResult={purged:[],blocked:await unverifiedArchives(engine)};
+    if (opts?.dryRun) return { purged: candidates.map(c => c.id), blocked: result.blocked };
     for(const source of candidates){
       try{const receipt=await runManagedSourceLifecycle(engine,{operation:'purge',sourceId:source.id,expectedIncarnation:source.incarnation,confirmDestructive:true,expiredOnly:true});if(!receipt.noop)result.purged.push(source.id);}
-      catch(error){result.blocked.push({id:source.id,reason:error instanceof Error?error.message:'Source lifecycle could not finish.'});}
+      catch(error){
+        const code=error instanceof OperationError&&error.code==='source_pages_remain'?error.code:undefined;
+        result.blocked.push({id:source.id,reason:error instanceof Error?error.message:'Source lifecycle could not finish.',...(code?{code,fix:renderAction((error as OperationError).fix!,cliRenderContext())}:{})});
+      }
     }
     return result;
   }
-  await assertUnmanagedCanonicalWriter(engine, 'sources purge');
+  if (!opts?.dryRun) await assertUnmanagedCanonicalWriter(engine, 'sources purge');
   const candidates = await engine.executeRaw<{ id: string; config: unknown; local_path: string | null }>(
     `SELECT id, config, local_path FROM sources WHERE ${EXPIRED_ARCHIVE_SQL} ORDER BY id`,
   );
   const purged: string[] = [];
   const blocked: PurgeExpiredResult['blocked'] = await unverifiedArchives(engine);
+  if (opts?.dryRun) return { purged: candidates.map(c => c.id), blocked };
   const cloneRoot = gbrainPath('clones');
   const items = new ItemRun('retention.expired_sources');
   for (const candidate of candidates) {
     const { id } = candidate;
     try {
-      if (await deleteSourceRow(engine, id, { expiredArchiveOnly: true })) {
+      if (await (await import('./owned-folder/remove.ts')).removeOwnedFolderThen(engine, id, {}, () => deleteSourceRow(engine, id, { expiredArchiveOnly: true }))) {
         purged.push(id);
         // github-kind mirrors are gbrain-owned only when created at the
         // default clone location. Never recursively delete an altered or
@@ -547,6 +554,10 @@ export async function purgeExpiredSources(
     } catch (err) {
       // SQLSTATE 23503 foreign_key_violation — same detection idiom as
       // oauth-provider.ts's delete path for this exact FK.
+      if (err instanceof OperationError && err.code === 'source_pages_remain') {
+        blocked.push({ id, code: err.code, reason: `${err.message} ${err.suggestion}`, fix: renderAction(err.fix!, cliRenderContext()) });
+        continue;
+      }
       if ((err as { code?: string })?.code === '23503') {
         blocked.push({
           id,

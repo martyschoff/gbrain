@@ -22,6 +22,7 @@
  */
 
 import type { BrainEngine } from '../engine.ts';
+import type { RetirementPrivacy } from '../engine-sql/entity-reads.ts';
 import { normalizeAlias } from '../search/alias-normalize.ts';
 import { foldNonDecomposingLatin } from '../latin-fold.ts';
 import { slugifySegment } from '../sync.ts';
@@ -29,9 +30,11 @@ import { slugifySegment } from '../sync.ts';
 /** Lazy: the mentions graph stays out of the OpenClaw plugin's static import graph. */
 const siblingCanonical: typeof import('../mentions/siblings.ts').siblingCanonical = async (...args) =>
   (await import('../mentions/siblings.ts')).siblingCanonical(...args);
-import { isMissingSchemaObject } from '../utils.ts';
-import { privatePagesFilterForCaller, privatePagesFilterFragment } from '../search/private-visibility.ts';
+import { isMissingSchemaObject, normalizeSlug } from '../utils.ts';
+import { privatePagesFilterForCaller, remoteReadFloorSql } from '../search/private-visibility.ts';
 import { rankingLinkSql } from '../link-ranking-policy.ts';
+import { isHoldingSlug } from '../facts-fence.ts';
+import { BASENAME_DIRS, PREFIX_EXPANSION_DIRS } from './basename-dirs.ts';
 
 /**
  * Canonicalize a free-form entity reference to a page slug.
@@ -67,8 +70,9 @@ export async function resolveEntitySlug(
 
   // 1. Exact match on slug. If raw already looks like a slug (or matches
   //    a row exactly), use it.
-  if (looksLikeSlug(trimmed)) {
-    const exact = await tryExactSlug(engine, source_id, trimmed);
+  const slugForm = exactSlugForm(trimmed);
+  if (looksLikeSlug(slugForm)) {
+    const exact = await tryExactSlug(engine, source_id, slugForm);
     if (exact) return exact.retired ? (await followRetirement(engine, source_id, exact.slug))?.slug ?? fallbackSlugify(trimmed) : exact.slug;
   }
 
@@ -110,7 +114,23 @@ export async function resolveEntitySlug(
   }
 
   // 4. Fallback: deterministic slugify.
-  return fallbackSlugify(trimmed);
+  return await accentedSlugFallback(engine, source_id, trimmed) ?? fallbackSlugify(trimmed);
+}
+
+/**
+ * C1 (memory-07): a path-shaped reference with letters beyond ASCII that is a
+ * well-formed slug once normalized (`people/ünal-example`) names the slug
+ * put_page stores for it, accents kept, so facts saved before the page exists
+ * land where the page will be. The accent-folded form fallbackSlugify mints
+ * (`people/unal-example`) still wins when a live page already holds it (a page
+ * imported from a file, whose slug sync folds). Null for any other reference.
+ */
+async function accentedSlugFallback(engine: BrainEngine, source_id: string, trimmed: string): Promise<string | null> {
+  const slugForm = storedSlugForm(trimmed);
+  if (!trimmed.includes('/') || !/[^\x00-\x7f]/.test(slugForm) || !looksLikeSlug(slugForm)) return null;
+  const folded = fallbackSlugify(trimmed);
+  if (folded && folded !== slugForm && (await tryExactSlug(engine, source_id, folded))?.retired === false) return folded;
+  return slugForm;
 }
 
 /**
@@ -126,7 +146,7 @@ export async function resolveEntitySlug(
  * (`slugifySegment`), so `Мария` lands on `мария`, not `''`. Latin names keep
  * the ASCII form (`o-brien`, `soren`). Null when nothing is left.
  */
-function fallbackSlugify(trimmed: string): string | null {
+export function fallbackSlugify(trimmed: string): string | null {
   const slug = trimmed.split('/').map(fallbackSegment).filter(Boolean).join('/');
   return slug || null;
 }
@@ -166,16 +186,28 @@ const NAME_NOISE_TOKENS = new Set(['the', 'inc', 'llc', 'ltd', 'co', 'corp', 'co
 
 /** True for pages that name one real-world person, company, fund or organization. */
 export function isIdentityEntity(slug: string, type?: string | null): boolean {
-  return (type != null && IDENTITY_TYPES.has(type)) || IDENTITY_DIRS.some(dir => slug.startsWith(dir));
+  return !isHoldingSlug(slug) && ((type != null && IDENTITY_TYPES.has(type)) || IDENTITY_DIRS.some(dir => slug.startsWith(dir)));
 }
 
-const FACT_ENTITY_TYPES = new Set(['concept', 'project', 'deal']);
-const FACT_ENTITY_DIRS = ['hosts/', 'projects/', 'concepts/', 'deals/'];
+const FACT_ENTITY_TYPES = new Set(['concept', 'project', 'deal', 'team', 'product', 'service', 'org', 'yc', 'civic', 'entity', 'vendor', 'host']);
+const LEGACY_FACT_ENTITY_DIRS = ['hosts/', 'projects/', 'concepts/', 'deals/'];
+const TYPED_FACT_ENTITY_DIRS = ['teams/', 'products/', 'services/', 'vendors/'];
+const EXPLICIT_DOCUMENT_TYPES = new Set([
+  'meeting', 'conversation', 'transcript', 'email', 'slack', 'podcast', 'video', 'talk', 'media',
+  'writing', 'source', 'inbox', 'decision', 'event', 'daily', 'journal', 'memo', 'digest', 'summary',
+  'report', 'atom', 'question', 'session', 'thread', 'doc', 'document',
+]);
 
-/** Pages a fuzzy fact attribution may land on: entities, never meetings, notes or other documents. */
+/** Pages a fuzzy fact attribution may land on: entities, never meetings, nested notes or other documents. */
 export function isFactEntityPage(slug: string, type: string | null): boolean {
-  return isIdentityEntity(slug, type) || (type != null && FACT_ENTITY_TYPES.has(type))
-    || FACT_ENTITY_DIRS.some(dir => slug.startsWith(dir));
+  if (isHoldingSlug(slug)) return false;
+  if (type != null && EXPLICIT_DOCUMENT_TYPES.has(type)) return false;
+  if (type === 'note' && slug.indexOf('/') !== slug.lastIndexOf('/')) return false;
+  if (isIdentityEntity(slug, type)) return true;
+  if (type != null && FACT_ENTITY_TYPES.has(type)) return true;
+  if (LEGACY_FACT_ENTITY_DIRS.some(dir => slug.startsWith(dir))) return true;
+  return (type == null || type === '' || type === 'page' || type === 'note')
+    && TYPED_FACT_ENTITY_DIRS.some(dir => slug.startsWith(dir) && !slug.slice(dir.length).includes('/'));
 }
 
 function nameTokens(value: string): string {
@@ -206,6 +238,24 @@ export function sameEntityName(reference: string, candidateTitle: string | null 
  * and a merged company or a superseded decision is still a record of its own
  * unless it names a target.
  */
+const RETIRED_STATUS_RE = /(^|[^a-z])(alias|redirect|redirected)([^a-z]|$)/i;
+
+function jsonbText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** JS mirror of `retiredPageSql` and Rust `cli_reads/{entities,reads}.rs` (Postgres `jsonb ->> key` coercion and U+0020 `btrim`). */
+export function isRetiredPageFrontmatter(frontmatter: Record<string, unknown> | null | undefined): boolean {
+  if (!frontmatter || typeof frontmatter !== 'object') return false;
+  const canonical = jsonbText(frontmatter.canonical).toLowerCase();
+  if (canonical === 'false' || canonical === 'no') return true;
+  if (/[^ ]/.test(jsonbText(frontmatter.superseded_by))) return true;
+  if (/[^ ]/.test(jsonbText(frontmatter.merged_into))) return true;
+  if (RETIRED_STATUS_RE.test(jsonbText(frontmatter.status))) return true;
+  return false;
+}
+
 export function retiredPageSql(p: string): string {
   return `(lower(COALESCE(${p}.frontmatter->>'canonical', '')) IN ('false', 'no')
     OR btrim(COALESCE(${p}.frontmatter->>'superseded_by', '')) <> ''
@@ -235,20 +285,13 @@ export async function followRetirement(
   engine: BrainEngine,
   source_id: string,
   slug: string,
-  privacy = '',
+  privacy: RetirementPrivacy = 'none',
 ): Promise<{ slug: string; type: string | null } | null> {
   const seen = new Set<string>();
   let current: string | null = slug;
   while (current && !seen.has(current) && seen.size <= MAX_RETIREMENT_HOPS) {
     seen.add(current);
-    const [row]: Array<{ slug: string; type: string | null; retired: boolean; target: string | null }> = await engine.executeRaw(
-      `SELECT p.slug, p.type, ${retiredPageSql('p')} AS retired,
-              COALESCE(NULLIF(btrim(p.frontmatter->>'superseded_by'), ''), NULLIF(btrim(p.frontmatter->>'merged_into'), '')) AS target
-         FROM pages p
-        WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL ${privacy}
-        LIMIT 1`,
-      [source_id, current],
-    );
+    const row = await engine.readRetirementHop(source_id, current, privacy);
     if (!row) return null;
     if (!row.retired) return { slug: row.slug, type: row.type };
     current = row.target ? redirectSlug(row.target) : null;
@@ -261,7 +304,7 @@ async function canonicalPages(
   engine: BrainEngine,
   source_id: string,
   slugs: string[],
-  privacy = '',
+  privacy: RetirementPrivacy = 'none',
 ): Promise<Array<{ slug: string; type: string | null }>> {
   const out = new Map<string, { slug: string; type: string | null }>();
   for (const slug of new Set(slugs)) {
@@ -350,15 +393,7 @@ function isBareName(raw: string): boolean {
   return true;
 }
 
-// hosts/projects joined people/companies after the 2026-08-06 memory eval: a
-// bare infra token ("hive") fell through to slugify and recall returned
-// nothing while the canonical hosts/<token> page + its facts sat one prefix
-// away. `infra/` is deliberately NOT here — it is a mixed namespace of
-// analysis/runbook documents (`infra/hive-dependency-audit-…`), and any such
-// doc would trip the ambiguity gate and re-break bare-token resolution.
-const PREFIX_EXPANSION_DIRS = ['people', 'companies', 'hosts', 'projects'] as const;
-/** Directories a bare entity name resolves under (findExactBasenameCandidates); factEntitySlugs reads the same set. */
-export const BASENAME_DIRS = [...PREFIX_EXPANSION_DIRS, 'concepts'] as const;
+export { BASENAME_DIRS };
 
 async function findExactBasenameCandidates(
   engine: BrainEngine,
@@ -418,8 +453,9 @@ export async function resolveEntitySlugWithSource(
   if (!trimmed) return null;
 
   // Mirror resolveEntitySlug's resolution chain but tag each branch.
-  if (looksLikeSlug(trimmed)) {
-    const exact = await tryExactSlug(engine, source_id, trimmed);
+  const slugForm = exactSlugForm(trimmed);
+  if (looksLikeSlug(slugForm)) {
+    const exact = await tryExactSlug(engine, source_id, slugForm);
     if (exact) {
       const canonical = exact.retired ? (await followRetirement(engine, source_id, exact.slug))?.slug : exact.slug;
       return canonical ? { slug: canonical, source: 'exact_page' } : fallbackResult(trimmed);
@@ -448,7 +484,8 @@ export async function resolveEntitySlugWithSource(
     if (fuzzy) return { slug: fuzzy, source: 'fuzzy_match' };
   }
 
-  return fallbackResult(trimmed);
+  const accented = await accentedSlugFallback(engine, source_id, trimmed);
+  return accented ? { slug: accented, source: 'fallback_slugify' } : fallbackResult(trimmed);
 }
 
 function fallbackResult(trimmed: string): ResolveResult | null {
@@ -492,7 +529,8 @@ export async function resolveStrictEntityReference(
 ): Promise<StrictResolution> {
   const trimmed = raw.trim();
   if (!trimmed) return { slug: null, miss: 'no_page' };
-  const privacy = opts.excludePrivate ? `AND ${opts.forCaller ? privatePagesFilterForCaller('p') : privatePagesFilterFragment('p')}` : '';
+  const retirementPrivacy: RetirementPrivacy = opts.excludePrivate ? (opts.forCaller ? 'caller' : 'floor') : 'none';
+  const privacy = opts.excludePrivate ? `AND ${opts.forCaller ? privatePagesFilterForCaller('p') : remoteReadFloorSql('p')}` : '';
   const live = async (slugs: string[]) => slugs.length === 0 ? [] : engine.executeRaw<{ slug: string; type: string | null }>(
     `SELECT p.slug, p.type FROM pages p
       WHERE p.source_id = $1 AND p.deleted_at IS NULL AND p.slug = ANY($2::text[]) ${privacy}`,
@@ -508,7 +546,7 @@ export async function resolveStrictEntityReference(
   const pick = async (found: Array<{ slug: string; type: string | null }>, arm: StrictResolutionArm): Promise<StrictResolution | null> => {
     if (found.length === 0) return null;
     // #6898: a retired page answers through its superseded_by target, which must be readable too.
-    const rows = await canonicalPages(engine, source_id, found.map(r => r.slug), privacy);
+    const rows = await canonicalPages(engine, source_id, found.map(r => r.slug), retirementPrivacy);
     if (rows.length === 0) return { slug: null, miss: 'not_entity' };
     if (rows.length > 1) {
       const sibling = await siblingCanonical(engine, source_id, rows.map(r => r.slug), { excludePrivate: opts.excludePrivate });
@@ -517,8 +555,8 @@ export async function resolveStrictEntityReference(
     return await isEntity(rows[0]) ? { slug: rows[0].slug, arm } : { slug: null, miss: 'not_entity' };
   };
 
-  if (looksLikeSlug(trimmed)) {
-    const exact = await pick(await live([trimmed]), 'exact_page');
+  if (looksLikeSlug(exactSlugForm(trimmed))) {
+    const exact = await pick(await live([exactSlugForm(trimmed)]), 'exact_page');
     if (exact) return exact;
   }
   const token = slugify(trimmed);
@@ -574,7 +612,7 @@ export async function entityReferenceCandidates(
   const trimmed = raw.trim();
   const token = slugify(trimmed);
   if (!token) return [];
-  const privacy = opts.excludePrivate ? `AND ${opts.forCaller ? privatePagesFilterForCaller('p') : privatePagesFilterFragment('p')}` : '';
+  const privacy = opts.excludePrivate ? `AND ${opts.forCaller ? privatePagesFilterForCaller('p') : remoteReadFloorSql('p')}` : '';
   const aliases = await aliasHitSlugs(engine, source_id, trimmed).catch(() => [] as string[]);
   const prefixed = (await findPrefixCandidates(engine, source_id, token)).map(c => c.slug);
   const named = await engine.executeRaw<{ slug: string }>(
@@ -835,6 +873,21 @@ async function tryPrefixExpansion(
     }
   }
   return null;
+}
+
+/**
+ * The form an exact slug lookup uses: a path-shaped reference with its accents
+ * composed (a decomposed `people/zoe\u0308-example` → NFC, the form writes store);
+ * any other reference unchanged. Case is kept, so mixed-case input still skips the
+ * exact-match path (#5421) and reaches the fallback, which lowercases it.
+ */
+function exactSlugForm(trimmed: string): string {
+  return trimmed.includes('/') ? trimmed.normalize('NFC') : trimmed;
+}
+
+/** The slug put_page would store for a path-shaped reference (normalizeSlug: lowercase + NFC). */
+function storedSlugForm(trimmed: string): string {
+  return trimmed.includes('/') ? normalizeSlug(trimmed) : trimmed;
 }
 
 export function looksLikeSlug(s: string): boolean {

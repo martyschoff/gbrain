@@ -5,8 +5,10 @@
  * tested-tree artifact (profile full) records the push commit's tree.
  * Pull-request runs (the cheap tier) are never candidates, and a diagnostic
  * dispatch skips full-suite. Every other case (API error, cancelled, partial,
- * re-run in progress, artifact missing or cheap, tree mismatch, non-merge
- * push) falls back to a full run with a reason code. Fixtures only; no network.
+ * re-run in progress, artifact missing or cheap, tree mismatch, root-commit
+ * push) falls back to a full run with a reason code. A one-parent (squashed)
+ * push has no merged head, so the newest full run on its tree decides. Fixtures
+ * only; no network.
  */
 import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -36,7 +38,8 @@ interface Fixture {
   runs?: FullRun[];
   jobs?: Record<string, JobRow[]>;
   artifacts?: Record<number, { value?: unknown; reason?: string }>;
-  fail?: 'runs' | 'jobs' | 'commit';
+  fail?: 'runs' | 'jobs' | 'commit' | 'pulls';
+  pulls?: Record<string, string[]>;
 }
 
 function fixture(f: Fixture): ReuseDeps & { jobCalls: string[] } {
@@ -55,6 +58,11 @@ function fixture(f: Fixture): ReuseDeps & { jobCalls: string[] } {
       return runs.filter(r => r.head_sha === sha);
     },
     async recentSuccessfulRuns() { return runs.filter(r => r.conclusion === 'success'); },
+    async recentRuns() { return runs; },
+    async pullHeads(sha) {
+      if (f.fail === 'pulls') throw new Error(`GitHub API GET commits/${sha}/pulls -> 502: bad gateway`);
+      return f.pulls?.[sha] ?? [];
+    },
     async jobs(runId, attempt) {
       if (f.fail === 'jobs') throw new Error('GitHub API GET jobs -> 500');
       jobCalls.push(`${runId}/${attempt}`);
@@ -172,9 +180,9 @@ describe('ci-reuse decision', () => {
     }
   });
 
-  test('a push that is not a merge commit falls back', async () => {
+  test('a root commit push (no parent) falls back', async () => {
     const run = prRun();
-    const deps = fixture({ commits: { [M]: { tree: T, parents: [BASE] }, [H]: { tree: T, parents: [BASE] } }, runs: [run], artifacts: { [run.id]: { value: treeJson(run) } } });
+    const deps = fixture({ commits: { [M]: { tree: T, parents: [] }, [H]: { tree: T, parents: [BASE] } }, runs: [run], artifacts: { [run.id]: { value: treeJson(run) } } });
     expect(await decide(deps, PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'not_merge_commit' });
   });
 
@@ -222,6 +230,97 @@ describe('ci-reuse decision', () => {
     const d = await decide(deps, PROFILES.test, M, REPO);
     expect(d).toMatchObject({ reuse: false, reason: 'run_cancelled' });
     expect(d.rejected.map(r => r.reason)).toEqual(['run_cancelled', 'artifact_missing']);
+  });
+
+  describe('a one-parent (squashed) push', () => {
+    const squash = (runs: FullRun[], over: Partial<Fixture> = {}) => fixture({
+      commits: { [M]: { tree: T, parents: [BASE] }, [H]: { tree: T, parents: [BASE] }, [H2]: { tree: T, parents: [BASE] }, [BASE]: { tree: OTHER, parents: [] } },
+      runs, artifacts: Object.fromEntries(runs.map(r => [r.id, { value: treeJson(r) }])), pulls: { [M]: [H] }, ...over,
+    });
+
+    test('reuses the passed full run of the pull request head whose tree equals the squash commit tree', async () => {
+      const run = prRun();
+      expect(await decide(squash([run]), PROFILES.test, M, REPO)).toMatchObject({ reuse: true, reason: 'identical_tree_full_run', tree: T, source: { run_id: 500, run_attempt: 1, sha: H } });
+    });
+
+    test('a one-parent push whose tree matches no full run still runs in full', async () => {
+      const unrelated = prRun({ id: 710, head_sha: BASE });
+      const d = await decide(squash([unrelated]), PROFILES.test, M, REPO);
+      expect(d).toMatchObject({ reuse: false, reason: 'no_candidate' });
+      expect(await decide(squash([]), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'no_candidate' });
+    });
+
+    test('a newer failed or in-progress full run on the tree refuses even when an older one passed', async () => {
+      const passed = prRun({ id: 500 });
+      const failed = prRun({ id: 600, conclusion: 'failure' });
+      expect(await decide(squash([passed, failed]), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'run_failed' });
+      const running = prRun({ id: 600, status: 'in_progress', conclusion: null });
+      expect(await decide(squash([passed, running]), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'run_in_progress' });
+      const redSuite = prRun({ id: 600 });
+      const deps = squash([passed, redSuite], { jobs: { '600/1': [{ name: 'full-suite', status: 'completed', conclusion: 'failure' }] } });
+      expect(await decide(deps, PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'full_suite_not_success' });
+    });
+
+    test('a newer cancelled run or one that skipped the full job looks further back', async () => {
+      const passed = prRun({ id: 500 });
+      const cancelled = prRun({ id: 600, conclusion: 'cancelled' });
+      const diagnostic = prRun({ id: 610 });
+      const deps = squash([passed, cancelled, diagnostic], { jobs: { '610/1': [{ name: 'full-suite', status: 'completed', conclusion: 'skipped' }] } });
+      const d = await decide(deps, PROFILES.test, M, REPO);
+      expect(d).toMatchObject({ reuse: true, source: { run_id: 500 } });
+      expect(d.rejected.map(r => r.reason)).toEqual(['full_suite_missing', 'run_cancelled']);
+    });
+
+    test('fork runs, pull_request runs and runs of the push commit itself never count', async () => {
+      const fork = prRun({ id: 600, head_repository: { full_name: 'someone-example/repo-example' } });
+      const cheap = prRun({ id: 610, event: 'pull_request' });
+      const itself = prRun({ id: 620, head_sha: M, event: 'push' });
+      expect(await decide(squash([fork, cheap, itself]), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'no_candidate' });
+      const failedFork = prRun({ id: 630, head_repository: { full_name: 'someone-example/repo-example' }, conclusion: 'failure' });
+      expect(await decide(squash([prRun(), failedFork]), PROFILES.test, M, REPO)).toMatchObject({ reuse: true, source: { run_id: 500 } });
+    });
+
+    test('#9577: a no-content merge of master made just before landing leaves the passed full run on the head before it, and that run is reused', async () => {
+      // The landed pull request's head H is a merge of master that changed no file, so it carries the tree the full
+      // run tested on H2 (its first parent) but only a cheap pull_request run of its own.
+      const MASTER = '5'.repeat(40);
+      const commits = { [M]: { tree: T, parents: [MASTER] }, [H]: { tree: T, parents: [H2, MASTER] }, [H2]: { tree: T, parents: [BASE, MASTER] }, [BASE]: { tree: OTHER, parents: [] }, [MASTER]: { tree: OTHER, parents: [] } };
+      const cheap = prRun({ id: 610, head_sha: H, event: 'pull_request' });
+      const full = prRun({ id: 500, head_sha: H2 });
+      const d = await decide(squash([cheap, full], { commits }), PROFILES.test, M, REPO);
+      expect(d).toMatchObject({ reuse: true, reason: 'identical_tree_full_run', tree: T, source: { run_id: 500, run_attempt: 1, sha: H2 } });
+      // The newest full run on the tree still decides: a newer failure on H2 refuses.
+      const failed = prRun({ id: 620, head_sha: H2, conclusion: 'failure' });
+      expect(await decide(squash([cheap, full, failed], { commits }), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'run_failed' });
+    });
+
+    test('a passed run on a same-tree head GitHub does not name for the commit (a hand-dispatched branch) is reused; a newer failure there refuses', async () => {
+      const elsewhere = prRun({ head_sha: H2 });
+      expect(await decide(squash([elsewhere]), PROFILES.test, M, REPO)).toMatchObject({ reuse: true, source: { run_id: 500, sha: H2 } });
+      expect(await decide(squash([elsewhere], { pulls: { [M]: [H2] } }), PROFILES.test, M, REPO)).toMatchObject({ reuse: true, source: { run_id: 500, sha: H2 } });
+      const failedElsewhere = prRun({ id: 600, head_sha: H2, conclusion: 'failure' });
+      expect(await decide(squash([prRun(), failedElsewhere]), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'run_failed' });
+    });
+
+    test('a one-parent push with no pull request behind it (a hand revert, a direct push) reuses a passed full run of its exact tree, and runs in full without one', async () => {
+      expect(await decide(squash([prRun()], { pulls: {} }), PROFILES.test, M, REPO)).toMatchObject({ reuse: true, source: { run_id: 500, sha: H } });
+      expect(await decide(squash([prRun({ head_sha: BASE })], { pulls: {} }), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'no_candidate' });
+    });
+
+    test('a named head with another tree never counts', async () => {
+      const deps = squash([prRun()], { commits: { [M]: { tree: T, parents: [BASE] }, [H]: { tree: OTHER, parents: [BASE] } } });
+      expect(await decide(deps, PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'no_candidate' });
+    });
+
+    test('a pull request lookup error runs in full', async () => {
+      expect(await decide(squash([prRun()], { fail: 'pulls' }), PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'api_error' });
+    });
+
+    test('a passed run whose artifact records another tree is rejected, never reused', async () => {
+      const run = prRun();
+      const deps = squash([run], { artifacts: { 500: { value: treeJson(run, { tree: OTHER }) } } });
+      expect(await decide(deps, PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'tree_mismatch' });
+    });
   });
 
   test('e2e uses its own job and artifact names', () => {
@@ -289,6 +388,120 @@ describe('ci-reuse API layer', () => {
     await expect(attemptJobs(refusing(() => 502), 500, 2)).rejects.toThrow('per_page=30&page=1 -> 502');
     await expect(attemptJobs(refusing(() => 404), 500, 2)).rejects.toThrow('per_page=100&page=1 -> 404');
   });
+
+  test('restClient retries a mid-body socket drop (ECONNRESET after HTTP 200) and transient artifact download errors, but never retries malformed JSON or 404', async () => {
+    const realFetch = globalThis.fetch;
+    const slept: number[] = [];
+    try {
+      let reqCalls = 0;
+      globalThis.fetch = (async () => {
+        reqCalls++;
+        if (reqCalls < 3) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => { throw new Error('The socket connection was closed unexpectedly'); },
+            json: async () => { throw new Error('The socket connection was closed unexpectedly'); },
+          } as unknown as Response;
+        }
+        return Response.json({ tree: { sha: T }, parents: [] });
+      }) as unknown as typeof fetch;
+      const client = restClient(REPO, 'token-example', async ms => { slept.push(ms); });
+      expect(await client.request<unknown>('GET', `repos/{repo}/git/commits/${M}`)).toEqual({ tree: { sha: T }, parents: [] });
+      expect(reqCalls).toBe(3);
+      expect(slept).toEqual(GET_RETRY_DELAYS_MS.slice(0, 2));
+
+      // Malformed JSON is not a network error and must not retry.
+      slept.length = 0;
+      let badJsonCalls = 0;
+      globalThis.fetch = (async () => {
+        badJsonCalls++;
+        return new Response('not-json', { status: 200 });
+      }) as unknown as typeof fetch;
+      await expect(client.request('GET', 'repos/{repo}/git/commits/bad')).rejects.toThrow();
+      expect(badJsonCalls).toBe(1);
+      expect(slept).toEqual([]);
+
+      // Download retries a 502 from blob storage and succeeds when the next attempt returns the zip bytes.
+      slept.length = 0;
+      let dlCalls = 0;
+      const blobUrl = 'https://blob-example.invalid/archive.zip';
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url === blobUrl) {
+          dlCalls++;
+          if (dlCalls === 1) return new Response('Bad Gateway', { status: 502 });
+          return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+        }
+        return new Response(null, { status: 302, headers: { location: blobUrl } });
+      }) as typeof fetch;
+      const bytes = await client.download!('repos/{repo}/actions/artifacts/1/zip');
+      expect(Array.from(bytes)).toEqual([1, 2, 3]);
+      expect(dlCalls).toBe(2);
+      expect(slept).toEqual([GET_RETRY_DELAYS_MS[0]]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test('carried-over full-suite job across run_attempt > 1 reuses only when started_at matches; re-run without fresh tree.json falls back', async () => {
+    const run = prRun({ run_attempt: 2 });
+    const carried = fixture({
+      runs: [run],
+      jobs: {
+        '500/1': [{ name: 'full-suite', status: 'completed', conclusion: 'success', started_at: '2026-12-01T10:00:00Z' }],
+        '500/2': [{ name: 'full-suite', status: 'completed', conclusion: 'success', started_at: '2026-12-01T10:00:00Z' }],
+      },
+      artifacts: { [run.id]: { value: treeJson(run, { run_attempt: 1 }) } },
+    });
+    expect(await decide(carried, PROFILES.test, M, REPO)).toMatchObject({ reuse: true, source: { run_id: 500, run_attempt: 2, sha: H } });
+
+    const rerunStale = fixture({
+      runs: [run],
+      jobs: {
+        '500/1': [{ name: 'full-suite', status: 'completed', conclusion: 'success', started_at: '2026-12-01T10:00:00Z' }],
+        '500/2': [{ name: 'full-suite', status: 'completed', conclusion: 'success', started_at: '2026-12-01T11:00:00Z' }],
+      },
+      artifacts: { [run.id]: { value: treeJson(run, { run_attempt: 1 }) } },
+    });
+    expect(await decide(rerunStale, PROFILES.test, M, REPO)).toMatchObject({ reuse: false, reason: 'artifact_mismatch' });
+  });
+
+  test('one-parent push queries jobs once per candidate, walks non-first same-tree parents, and scans past 20 distinct fallback heads', async () => {
+    const MASTER = '5'.repeat(40);
+    const commits: Record<string, Commit> = {
+      [M]: { tree: T, parents: [MASTER] },
+      [H]: { tree: T, parents: [MASTER, H2] },
+      [H2]: { tree: T, parents: [BASE] },
+      [BASE]: { tree: OTHER, parents: [] },
+      [MASTER]: { tree: OTHER, parents: [] },
+    };
+    const full = prRun({ id: 500, head_sha: H2 });
+    const deps = fixture({
+      commits,
+      runs: [full],
+      artifacts: { 500: { value: treeJson(full) } },
+      pulls: { [M]: [H] },
+    });
+    expect(await decide(deps, PROFILES.test, M, REPO)).toMatchObject({ reuse: true, source: { run_id: 500, sha: H2 } });
+    expect(deps.jobCalls).toEqual(['500/1']);
+
+    // 25 newer unrelated heads before a matching same-tree run (was truncated at MAX_FALLBACK_HEADS = 20).
+    const manyCommits: Record<string, Commit> = { [M]: { tree: T, parents: [BASE] }, [BASE]: { tree: OTHER, parents: [] }, [H2]: { tree: T, parents: [BASE] } };
+    const manyRuns: FullRun[] = [prRun({ id: 100, head_sha: H2 })];
+    for (let i = 0; i < 25; i++) {
+      const sha = i.toString(16).padStart(40, 'f');
+      manyCommits[sha] = { tree: OTHER, parents: [BASE] };
+      manyRuns.push(prRun({ id: 200 + i, head_sha: sha }));
+    }
+    const deep = fixture({
+      commits: manyCommits,
+      runs: manyRuns,
+      artifacts: { 100: { value: treeJson(manyRuns[0]!) } },
+      pulls: {},
+    });
+    expect(await decide(deep, PROFILES.test, M, REPO)).toMatchObject({ reuse: true, source: { run_id: 100, sha: H2 } });
+  });
 });
 
 describe('ci-reuse outputs', () => {
@@ -346,6 +559,7 @@ describe('ci-reuse remote-gate decision', () => {
       async runsForHead(file, sha) { return o.runs.filter(r => r.file === file && r.head_sha === sha); },
       async recentSuccessfulRuns(file) { return o.runs.filter(r => r.file === file && r.conclusion === 'success'); },
       async recentRuns(file) { return o.runs.filter(r => r.file === file); },
+      async pullHeads() { return []; },
       async jobs(runId, attempt) {
         const r = o.runs.find(x => x.id === runId)!;
         return o.jobs?.[`${runId}/${attempt}`] ?? [{ name: files[r.file].job, status: 'completed', conclusion: 'success' }];
@@ -697,5 +911,11 @@ describe('ci-reuse remote-gate decision', () => {
     const M2 = '7'.repeat(40);
     const deps = gate({ commits: { [A]: { tree: T, parents: [BASE] }, [M2]: { tree: T, parents: [BASE, A] } }, runs: [run('test.yml'), run('e2e.yml')] });
     expect(await decideGate(deps, PROFILES.test, M2, T, REPO)).toMatchObject({ state: 'reuse', tests: 600 });
+  });
+});
+describe('docs/ci-event-parity.md', () => {
+  test('carries no paragraph cut short by a line-truncation marker', () => {
+    const doc = readFileSync(resolve(import.meta.dir, '../../docs/ci-event-parity.md'), 'utf8');
+    expect(doc).not.toMatch(/\(line truncated to \d+ chars\)/);
   });
 });
