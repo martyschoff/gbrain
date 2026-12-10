@@ -1,0 +1,20 @@
+{
+  "gate_logs": [
+    "__HOME__/Library/Logs/com.gbrain.funnel-gate.err.1",
+    "__HOME__/Library/Logs/com.gbrain.funnel-gate.err"
+  ],
+  "serve_rows": {
+    "command": ["__EXPORT_COMMAND__"]
+  },
+  "recipients": [
+    "recipient-one@example.invalid",
+    "recipient-two@example.invalid"
+  ],
+  "from": "readers-report@example.invalid",
+  "sender": {
+    "kind": "file",
+    "out_dir": "__HOME__/.gbrain/readers-report/out"
+  },
+  "host_label": "Run on the 48 (__HOST_NAME__)",
+  "display_names": {}
+}

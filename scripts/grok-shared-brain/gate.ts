@@ -8,6 +8,7 @@
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer, type Server } from 'node:http';
 import { authorizeRoute, evaluateMcpBody, queryTargetsSharedWrite, routeClass } from './mcp-policy.ts';
+import { describeMcpAccess, formatAccessLine, knownSourcesOf, type AccessEntry } from './access-log.ts';
 import { authenticate, pathInside, redactSecrets, type FunnelConfig } from './tokens.ts';
 import { createUpstreamTokens, UpstreamTokenError, type TokenEndpointFetch, type UpstreamAuthorization } from './upstream-token.ts';
 
@@ -299,6 +300,7 @@ export function createFunnelGate(options: GateOptions): Server {
     }
   }
   const now = options.now ?? Date.now;
+  const known = knownSourcesOf(options.config);
   const log = options.log ?? (() => {});
   const rate = options.rateLimit ?? {
     windowMs: options.config.rate_limit.window_ms,
@@ -331,9 +333,17 @@ export function createFunnelGate(options: GateOptions): Server {
     const auth = authenticate(presented, options.config);
     const secret = presented?.replace(/^Bearer\s+/i, '').trim();
     const hidden = [presented ?? '', secret ?? ''].filter(item => item.length > 0);
+    let accesses: AccessEntry[] = [];
     const finish = (status: number, client: string, upstreamSecret?: string | null) => {
       const extras = upstreamSecret ? [...hidden, upstreamSecret] : [...hidden];
-      log(redactSecrets(`${method} ${url.pathname} client=${client} status=${status}`, extras));
+      const prefix = `${method} ${url.pathname} client=${client} status=${status}`;
+      if (accesses.length === 0) {
+        log(redactSecrets(formatAccessLine(prefix, now()), extras));
+        return;
+      }
+      for (const entry of accesses) {
+        log(redactSecrets(formatAccessLine(prefix, now(), entry), extras));
+      }
     };
     if (!auth.ok) {
       finish(401, '-');
@@ -377,6 +387,7 @@ export function createFunnelGate(options: GateOptions): Server {
         else sendJson(res, decision.status, { error: decision.error, code: decision.code });
         return;
       }
+      accesses = describeMcpAccess(body.toString('utf8'), known);
     }
     const sendTokenError = (error: unknown) => {
       if (res.headersSent) return;
