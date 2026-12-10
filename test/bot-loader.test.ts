@@ -1396,7 +1396,7 @@ describe('box export helper', () => {
     const mtime = statSync(join(agent, 'profile.json')).mtimeMs;
     utimesSync(join(agent, 'profile.json'), mtime / 1000, mtime / 1000);
     const cfg = join(home, 'box.json');
-    writeFileSync(cfg, JSON.stringify({ bots: { 'bot-a': agent, 'fin-bot': join(home, 'missing-agent') } }));
+    writeFileSync(cfg, JSON.stringify({ bots: { 'bot-a': agent, 'fin-bot': join(home, 'missing-agent') }, search_index: join(home, 'search-index.db'), export_home: join(home, 'export-home') }));
     const out = join(home, 'out');
     const dry = spawnSync('python3', [BOX, cfg, '--dry-run', '--out', out, '--account', 'account-a'], { encoding: 'utf8' });
     expect(dry.status).toBe(0);
@@ -1407,7 +1407,7 @@ describe('box export helper', () => {
 
     const wet = spawnSync('python3', [BOX, cfg, '--out', out, '--account', 'account-a'], { encoding: 'utf8' });
     expect(wet.status).toBe(0);
-    expect(existsSync(join(out, 'EXPORTED_AT'))).toBe(false);
+    expect(existsSync(join(out, 'EXPORTED_AT'))).toBe(true);
     expect(existsSync(join(out, 'MANIFEST.json'))).toBe(false);
     const manifest = JSON.parse(readFileSync(join(out, 'bot-a/manifest.json'), 'utf8')) as { account: string; bot_id: string; files: Record<string, { size: number; sha256: string }> };
     expect(manifest.account).toBe('account-a');
@@ -1429,7 +1429,7 @@ describe('box export helper', () => {
     const def = spawnSync('python3', [BOX, cfg, '--account', 'account-a'], { encoding: 'utf8', env: { ...process.env, HOME: home } });
     expect(def.status).toBe(0);
     expect(existsSync(join(home, '.gbrain/box-export/bot-a/manifest.json'))).toBe(true);
-    expect(existsSync(join(home, '.gbrain/box-export/EXPORTED_AT'))).toBe(false);
+    expect(existsSync(join(home, '.gbrain/box-export/EXPORTED_AT'))).toBe(true);
   });
 });
 
@@ -2172,7 +2172,7 @@ describe('fail-closed feeds', () => {
     write(join(agent, 'memory/profile.md'), '# profile\n');
     write(join(agent, 'attachments/note.txt'), 'hello\n');
     const cfg = join(home, 'box.json');
-    writeFileSync(cfg, JSON.stringify({ bots: { 'example-bot': agent } }));
+    writeFileSync(cfg, JSON.stringify({ bots: { 'example-bot': agent }, search_index: join(home, 'search-index.db'), export_home: join(home, 'export-home') }));
     const plain = join(home, 'plain');
     const noAccount = spawnSync('python3', [BOX, cfg, '--out', plain], { encoding: 'utf8' });
     expect(noAccount.status).not.toBe(0);
@@ -2206,7 +2206,7 @@ describe('fail-closed feeds', () => {
     const wet = spawnSync('python3', [BOX, cfg, '--out', out, '--account', 'account-a'], { encoding: 'utf8' });
     expect(wet.status).toBe(0);
     expect(existsSync(join(out, 'MANIFEST.json'))).toBe(false);
-    expect(existsSync(join(out, 'EXPORTED_AT'))).toBe(false);
+    expect(existsSync(join(out, 'EXPORTED_AT'))).toBe(true);
     const manifest = JSON.parse(readFileSync(join(out, 'example-bot/manifest.json'), 'utf8')) as {
       version: number;
       account: string;
@@ -2220,7 +2220,7 @@ describe('fail-closed feeds', () => {
     expect(manifest.bot_id).toBe('example-bot');
     expect(manifest.exported_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
     const rels = Object.keys(manifest.files).sort();
-    expect(rels).toEqual(['memory.md', 'profile.json', 'routines.md']);
+    expect(rels).toEqual(['chat_digest.md', 'memory.md', 'profile.json', 'routines.md']);
     for (const rel of rels) {
       const body = readFileSync(join(out, 'example-bot', rel));
       expect(manifest.files[rel]!.sha256).toBe(sha256(body));

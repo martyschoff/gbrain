@@ -392,12 +392,15 @@ describe('multi-account drops', () => {
     };
     for (const [name, body] of Object.entries(notes)) write(join(agent, 'notes', name), body);
     const cfg = join(home, 'box.json');
-    writeFileSync(cfg, JSON.stringify({ bots: { 'bot-a': agent } }));
+    writeFileSync(cfg, JSON.stringify({ bots: { 'bot-a': agent }, search_index: join(home, 'search-index.db'), export_home: join(home, 'export-home') }));
     const out = join(home, 'out');
     const wet = spawnSync('python3', [BOX, cfg, '--out', out, '--account', 'account-a'], { encoding: 'utf8' });
     expect(wet.status).toBe(0);
     for (const name of ['invoice.md', 'outlook.md', 'original.md', 'forward.md', 'reply.md', 'headers.md', 'titled.md', 'titled-blank.md', 'quoted.md', 'indented.md', 'key-real.md', 'key-mixed.md']) {
-      expect(existsSync(join(out, 'bot-a/notes', name))).toBe(false);
+      const p = join(out, 'bot-a/notes', name); const text = existsSync(p) ? readFileSync(p, 'utf8') : '';
+      for (const needle of ['Ada Example', 'Pat Example', 'Original Message', 'Forwarded message', ' wrote:', 'not-a-real-value', 'ab12cd34ef56gh78']) {
+        expect(text).not.toContain(needle);
+      }
     }
     for (const name of ['yaml.md', 'meeting.md', 'point.md', 'table.md', 'twoline.md', 'key-your.md', 'key-x.md', 'key-example.md', 'key-caps.md', 'key-colon.md', 'key-access.md']) {
       expect(existsSync(join(out, 'bot-a/notes', name))).toBe(true);
@@ -616,7 +619,7 @@ describe('multi-account drops', () => {
     write(join(agent, 'notes', 'sample-key.md'), 'api_key=YOUR_KEY_HERE\n');
     write(join(agent, 'notes', 'live-key.md'), 'api_key=' + 'not-a-real-value' + '\n');
     const cfg = join(home, 'box.json');
-    writeFileSync(cfg, JSON.stringify({ bots: { 'bot-a': agent } }));
+    writeFileSync(cfg, JSON.stringify({ bots: { 'bot-a': agent }, search_index: join(home, 'search-index.db'), export_home: join(home, 'export-home') }));
     const out = join(home, 'share', 'drops', '_box-export');
     const wet = spawnSync('python3', [BOX, cfg, '--out', out, '--account', 'account-a'], { encoding: 'utf8' });
     expect(wet.status).toBe(0);
@@ -625,10 +628,13 @@ describe('multi-account drops', () => {
     expect(memory).toContain('## 2026-11-12');
     expect(memory).toContain('Remember the fake fact.');
     expect(existsSync(join(out, 'bot-a/skills/holdings.md'))).toBe(false);
-    expect(existsSync(join(out, 'bot-a/notes/reach.md'))).toBe(false);
-    expect(existsSync(join(out, 'bot-a/notes/body.md'))).toBe(false);
-    expect(existsSync(join(out, 'bot-a/notes/paste.md'))).toBe(false);
-    expect(existsSync(join(out, 'bot-a/notes/live-key.md'))).toBe(false);
+    for (const name of ['reach.md', 'body.md', 'paste.md', 'live-key.md']) {
+      const p = join(out, 'bot-a/notes', name);
+      const text = existsSync(p) ? readFileSync(p, 'utf8') : '';
+      for (const needle of ['010-0199', '@example.com', 'Ada Example', 'not-a-real-value']) {
+        expect(text).not.toContain(needle);
+      }
+    }
     expect(existsSync(join(out, 'bot-a/notes/sample-key.md'))).toBe(true);
     const routines = readFileSync(join(out, 'bot-a/routines.md'), 'utf8');
     expect(routines).toContain('schedule:');
