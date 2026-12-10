@@ -11,7 +11,10 @@ function makeConfig(overrides?: Partial<ReportConfig>): ReportConfig {
   return {
     gate_logs: [GATE_LOG_PATH],
     serve_rows: { file: SERVE_ROWS_PATH },
-    recipients: ['reader1@example.org', 'reader2@example.org'],
+    to: ['reader1@example.org', 'reader2@example.org'],
+    cc: [],
+    from_name: '',
+    sign_off: '',
     from: 'report@example.org',
     sender: { kind: 'file' },
     host_label: 'test-host',

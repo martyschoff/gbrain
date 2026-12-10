@@ -28,7 +28,7 @@ describe('config', () => {
     const env = { HOME: '/home/test' };
     const config = parseConfig(raw, env);
     expect(config.gate_logs).toEqual(['/var/log/gate1.log']);
-    expect(config.recipients).toEqual(['user@example.com']);
+    expect(config.to).toEqual(['user@example.com']);
     expect(config.from).toBe('noreply@example.com');
     expect(config.sender.kind).toBe('file');
     expect(config.host_label).toBe('Test Host');
@@ -52,7 +52,7 @@ describe('config', () => {
       GBRAIN_READERS_OUT_DIR: '/custom/out',
     };
     const config = parseConfig(raw, env);
-    expect(config.recipients).toEqual(['new@mail.test', 'another@mail.test']);
+    expect(config.to).toEqual(['new@mail.test', 'another@mail.test']);
     expect(config.from).toBe('newfrom@example.com');
     expect(config.sender.kind).toBe('command');
     expect(config.sender.command).toEqual(['sendmail', '-t']);
@@ -154,7 +154,7 @@ describe('config', () => {
       display_names: {},
     };
     const config = parseConfig(raw, {});
-    expect(config.recipients).toEqual(['user@example.com']);
+    expect(config.to).toEqual(['user@example.com']);
   });
 
   test('.invalid recipients refused for command sender', () => {
@@ -249,7 +249,7 @@ describe('config', () => {
     };
     fs.writeFileSync(configPath, JSON.stringify(raw));
     const config = loadConfig(configPath, {});
-    expect(config.recipients).toEqual(['user@example.com']);
+    expect(config.to).toEqual(['user@example.com']);
   });
 
   test('loadConfig throws on invalid JSON', () => {

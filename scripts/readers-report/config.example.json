@@ -4,13 +4,22 @@
     "__HOME__/Library/Logs/com.gbrain.funnel-gate.err"
   ],
   "serve_rows": {
-    "command": ["__EXPORT_COMMAND__"]
+    "command": [
+      "__BUN__",
+      "__REPO__/scripts/readers-report/cli-serve-export.ts",
+      "--days",
+      "14"
+    ]
   },
-  "recipients": [
-    "recipient-one@example.invalid",
-    "recipient-two@example.invalid"
+  "to": [
+    "to-recipient@example.com"
   ],
-  "from": "readers-report@example.invalid",
+  "cc": [
+    "cc-recipient@example.com"
+  ],
+  "from": "sender-inbox@example.com",
+  "from_name": "sender-name",
+  "sign_off": "sender-name",
   "sender": {
     "kind": "file",
     "out_dir": "__HOME__/.gbrain/readers-report/out"

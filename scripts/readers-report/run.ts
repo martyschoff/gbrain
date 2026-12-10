@@ -7,6 +7,7 @@ import { parseServeRows } from './serve-parse.ts';
 import { buildReportData } from './aggregate.ts';
 import { renderHtml, renderText, reportSubject } from './render.ts';
 import { createSender, SendError } from './sender.ts';
+import { AgentMailSender } from './agentmail-sender.ts';
 import type { ReportConfig } from './config.ts';
 import type { Sender, Message } from './sender.ts';
 import type { Windows } from './types.ts';
@@ -100,14 +101,16 @@ export async function runReport(
   });
 
   // 8. Render
-  const renderOpts = { hostLabel: config.host_label };
+  const renderOpts = { hostLabel: config.host_label, signOff: config.sign_off || undefined };
   const html = renderHtml(data, renderOpts);
   const text = renderText(data, renderOpts);
 
   // 9. Build message
   const message: Message = {
     from: config.from,
-    to: config.recipients,
+    fromName: config.from_name || undefined,
+    to: config.to,
+    cc: config.cc.length > 0 ? config.cc : undefined,
     subject: reportSubject(data),
     html,
     text,
@@ -115,7 +118,23 @@ export async function runReport(
   };
 
   // 10. Send
-  const sender = deps?.sender ?? createSender(config.sender);
+  let sender: Sender;
+  if (deps?.sender) {
+    sender = deps.sender;
+  } else if (config.sender.kind === 'agentmail') {
+    const defaultKeyPath = path.join(process.env.HOME ?? '~', '.gbrain', 'serve', 'agentmail.key');
+    sender = new AgentMailSender(
+      {
+        inboxId: config.sender.inbox_id!,
+        apiBase: config.sender.api_base,
+        keyFile: config.sender.key_file ?? defaultKeyPath,
+        fallbackOutDir: config.sender.out_dir ?? './out',
+      },
+      { stderr },
+    );
+  } else {
+    sender = createSender(config.sender);
+  }
   const result = await sender.send(message);
 
   // 11. Write summary to stderr

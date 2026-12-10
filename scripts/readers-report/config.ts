@@ -2,16 +2,22 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 export interface SenderConfig {
-  kind: 'file' | 'command';
+  kind: 'file' | 'command' | 'agentmail';
   out_dir?: string;
   command?: string[];
+  inbox_id?: string;
+  api_base?: string;
+  key_file?: string;
 }
 
 export interface ReportConfig {
   gate_logs: string[];
   serve_rows: { file?: string; command?: string[] };
-  recipients: string[];
+  to: string[];
+  cc: string[];
   from: string;
+  from_name: string;
+  sign_off: string;
   sender: SenderConfig;
   host_label: string;
   display_names: Record<string, string>;
@@ -25,6 +31,7 @@ export class ConfigError extends Error {
 }
 
 const SECRET_RE = /pass(word)?|secret|token|api[_-]?key|credential|auth/i;
+const CONTROL_RE = /[\x00-\x1f\x7f]/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PLACEHOLDER_DOMAINS = ['example.com', 'example.org', 'example.net'];
 
@@ -56,7 +63,7 @@ function checkSecrets(obj: unknown, path: string = ''): void {
   }
   if (typeof obj === 'object') {
     for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-      if (SECRET_RE.test(key)) {
+      if (key !== 'key_file' && SECRET_RE.test(key)) {
         throw new ConfigError(`Secret-like key detected: ${key}`);
       }
       checkSecrets(value, path ? `${path}.${key}` : key);
@@ -82,6 +89,51 @@ function validateNonEmptyStringArray(val: unknown, fieldName: string): string[] 
     throw new ConfigError(`Empty array for field: ${fieldName}`);
   }
   return arr;
+}
+
+function validateOptionalString(val: unknown, fieldName: string, maxLen: number = 100): string {
+  if (val === undefined || val === null) return '';
+  if (typeof val !== 'string') {
+    throw new ConfigError(`Invalid field: ${fieldName}`);
+  }
+  if (val.length > maxLen) {
+    throw new ConfigError(`Field exceeds max length: ${fieldName}`);
+  }
+  if (CONTROL_RE.test(val)) {
+    throw new ConfigError(`Invalid characters in field: ${fieldName}`);
+  }
+  return val;
+}
+
+function validateEmailList(addrs: string[], fieldName: string): void {
+  for (const a of addrs) {
+    if (a.length > 254) {
+      throw new ConfigError(`Address exceeds 254 characters in: ${fieldName}`);
+    }
+    if (!EMAIL_RE.test(a)) {
+      throw new ConfigError(`Invalid address format in: ${fieldName}`);
+    }
+  }
+}
+
+function parseCommaSeparated(val: string): string[] {
+  return val.split(',').map(s => s.trim()).filter(Boolean);
+}
+
+function buildDefaultApiBase(): string {
+  return ['https://api.agentmail', '.to'].join('');
+}
+
+function validateApiBase(url: string): void {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:') return;
+    if (parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1') return;
+    throw new ConfigError('api_base must be https (http only allowed for 127.0.0.1)');
+  } catch (e) {
+    if (e instanceof ConfigError) throw e;
+    throw new ConfigError('Invalid api_base URL');
+  }
 }
 
 export function parseConfig(
@@ -133,34 +185,46 @@ export function parseConfig(
     }
   }
 
-  // recipients
-  let recipients: string[] = [];
-  if (Array.isArray(obj.recipients)) {
-    recipients = obj.recipients as string[];
-  }
-  if (typeof obj.recipients === 'string') {
-    recipients = (obj.recipients as string).split(',').map(s => s.trim()).filter(Boolean);
+  // to (with backward compat for recipients)
+  let to: string[] = [];
+  if (Array.isArray(obj.to)) {
+    to = obj.to as string[];
+  } else if (Array.isArray(obj.recipients)) {
+    to = obj.recipients as string[];
+  } else if (typeof obj.recipients === 'string') {
+    to = parseCommaSeparated(obj.recipients as string);
   }
 
-  // Env overrides
+  // cc
+  let cc: string[] = [];
+  if (Array.isArray(obj.cc)) {
+    cc = obj.cc as string[];
+  } else if (typeof obj.cc === 'string') {
+    cc = parseCommaSeparated(obj.cc as string);
+  }
+
+  // Env overrides for to
+  if (env.GBRAIN_READERS_TO) {
+    to = parseCommaSeparated(env.GBRAIN_READERS_TO);
+  }
   if (env.GBRAIN_READERS_RECIPIENTS) {
-    recipients = env.GBRAIN_READERS_RECIPIENTS.split(',').map(s => s.trim()).filter(Boolean);
+    to = parseCommaSeparated(env.GBRAIN_READERS_RECIPIENTS);
   }
 
-  if (recipients.length === 0) {
-    throw new ConfigError('At least one recipient is required');
+  // Env overrides for cc
+  if (env.GBRAIN_READERS_CC) {
+    cc = parseCommaSeparated(env.GBRAIN_READERS_CC);
   }
-  if (recipients.length > 5) {
-    throw new ConfigError('At most 5 recipients allowed');
+
+  // Validate to
+  if (to.length === 0) {
+    throw new ConfigError('At least one recipient is required in to');
   }
-  for (const r of recipients) {
-    if (r.length > 254) {
-      throw new ConfigError('Recipient address exceeds 254 characters');
-    }
-    if (!EMAIL_RE.test(r)) {
-      throw new ConfigError('Invalid recipient address format');
-    }
+  if (to.length + cc.length > 5) {
+    throw new ConfigError('At most 5 recipients allowed (to + cc)');
   }
+  validateEmailList(to, 'to');
+  validateEmailList(cc, 'cc');
 
   // from
   let from: string = (typeof obj.from === 'string') ? obj.from : '';
@@ -171,20 +235,41 @@ export function parseConfig(
     throw new ConfigError('Missing field: from');
   }
 
+  // from_name
+  let from_name: string = '';
+  if (typeof obj.from_name === 'string') {
+    from_name = validateOptionalString(obj.from_name, 'from_name');
+  }
+  if (env.GBRAIN_READERS_FROM_NAME !== undefined) {
+    from_name = validateOptionalString(env.GBRAIN_READERS_FROM_NAME, 'from_name');
+  }
+
+  // sign_off
+  let sign_off: string = '';
+  if (typeof obj.sign_off === 'string') {
+    sign_off = validateOptionalString(obj.sign_off, 'sign_off');
+  }
+  if (env.GBRAIN_READERS_SIGN_OFF !== undefined) {
+    sign_off = validateOptionalString(env.GBRAIN_READERS_SIGN_OFF, 'sign_off');
+  }
+
   // sender
   let sender: SenderConfig = { kind: 'file', out_dir: './out' };
   if (typeof obj.sender === 'object' && obj.sender !== null && !Array.isArray(obj.sender)) {
     const s = obj.sender as Record<string, unknown>;
-    if (s.kind === 'file' || s.kind === 'command') {
+    if (s.kind === 'file' || s.kind === 'command' || s.kind === 'agentmail') {
       sender = { kind: s.kind };
       if (s.out_dir !== undefined) sender.out_dir = s.out_dir as string;
       if (s.command !== undefined) sender.command = s.command as string[];
+      if (s.inbox_id !== undefined) sender.inbox_id = s.inbox_id as string;
+      if (s.api_base !== undefined) sender.api_base = s.api_base as string;
+      if (s.key_file !== undefined) sender.key_file = s.key_file as string;
     }
   }
 
-  // Env overrides for sender
-  if (env.GBRAIN_READERS_SENDER === 'file' || env.GBRAIN_READERS_SENDER === 'command') {
-    sender.kind = env.GBRAIN_READERS_SENDER;
+  // Env overrides for sender kind
+  if (env.GBRAIN_READERS_SENDER === 'file' || env.GBRAIN_READERS_SENDER === 'command' || env.GBRAIN_READERS_SENDER === 'agentmail') {
+    sender.kind = env.GBRAIN_READERS_SENDER as SenderConfig['kind'];
   }
   if (env.GBRAIN_READERS_SENDER_COMMAND) {
     try {
@@ -199,9 +284,20 @@ export function parseConfig(
   }
   if (env.GBRAIN_READERS_OUT_DIR) {
     sender.out_dir = env.GBRAIN_READERS_OUT_DIR;
-    if (sender.kind === 'file') {
-      // keep kind as file
-    }
+  }
+
+  // Env overrides for agentmail
+  if (env.GBRAIN_READERS_AGENTMAIL_INBOX_ID) {
+    sender.inbox_id = env.GBRAIN_READERS_AGENTMAIL_INBOX_ID;
+    if (sender.kind !== 'agentmail') sender.kind = 'agentmail';
+  }
+  if (env.GBRAIN_READERS_AGENTMAIL_KEY_FILE) {
+    sender.key_file = env.GBRAIN_READERS_AGENTMAIL_KEY_FILE;
+    if (sender.kind !== 'agentmail') sender.kind = 'agentmail';
+  }
+  if (env.GBRAIN_READERS_AGENTMAIL_API_BASE) {
+    sender.api_base = env.GBRAIN_READERS_AGENTMAIL_API_BASE;
+    if (sender.kind !== 'agentmail') sender.kind = 'agentmail';
   }
 
   // Validate sender
@@ -215,9 +311,42 @@ export function parseConfig(
       }
     }
     // Refuse placeholder recipients for command sender
-    for (const r of recipients) {
+    for (const r of to) {
       if (isPlaceholderRecipient(r)) {
         throw new ConfigError('Placeholder recipients are not allowed with command sender');
+      }
+    }
+    for (const r of cc) {
+      if (isPlaceholderRecipient(r)) {
+        throw new ConfigError('Placeholder recipients are not allowed with command sender');
+      }
+    }
+  }
+
+  if (sender.kind === 'agentmail') {
+    if (!sender.inbox_id || typeof sender.inbox_id !== 'string' || sender.inbox_id.trim() === '') {
+      throw new ConfigError('sender.inbox_id is required for agentmail sender');
+    }
+    if (!sender.key_file) {
+      sender.key_file = '~/.gbrain/serve/agentmail.key';
+    }
+    sender.key_file = expandTilde(sender.key_file, env);
+    if (!sender.api_base) {
+      sender.api_base = buildDefaultApiBase();
+    }
+    validateApiBase(sender.api_base);
+    if (!sender.out_dir) {
+      sender.out_dir = './out';
+    }
+    // Refuse placeholder recipients for agentmail sender
+    for (const r of to) {
+      if (isPlaceholderRecipient(r)) {
+        throw new ConfigError('Placeholder recipients are not allowed with agentmail sender');
+      }
+    }
+    for (const r of cc) {
+      if (isPlaceholderRecipient(r)) {
+        throw new ConfigError('Placeholder recipients are not allowed with agentmail sender');
       }
     }
   }
@@ -241,8 +370,11 @@ export function parseConfig(
   return {
     gate_logs,
     serve_rows,
-    recipients,
+    to,
+    cc,
     from,
+    from_name,
+    sign_off,
     sender,
     host_label,
     display_names,

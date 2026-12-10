@@ -34,7 +34,11 @@ The original `METHOD PATH client=NAME status=NNN` prefix is unchanged and always
 
 ### Serve rows export (JSONL)
 
-Writer and reader identity comes from the `mcp_request_log` table. The install picks the export mechanism (a command that emits JSONL to stdout). Each row has exactly these fields:
+Writer and reader identity comes from the `mcp_request_log` table. The export is `scripts/readers-report/cli-serve-export.ts` (the readable SQL is in `scripts/readers-report/serve-export.sql`). It runs `BEGIN READ ONLY`, checks `current_setting('transaction_read_only')` is `on`, runs the SELECT of the five columns for the past 7 days (parameterised, half-open window), and always ends with `ROLLBACK`.
+
+Connection is only via the environment variable `GBRAIN_READERS_DB`: a `postgres://` URL (used via `Bun.SQL`) or a PGLite data directory (optionally prefixed `pglite:`).
+
+Output: JSON Lines on stdout with exactly these five fields:
 
 | Field | Description |
 |-------|-------------|
@@ -46,14 +50,7 @@ Writer and reader identity comes from the `mcp_request_log` table. The install p
 
 **No `params` or `error_message` columns may be exported.**
 
-Example read-only SQL for the window:
-
-```sql
-SELECT created_at, agent_name, token_name, operation, status
-FROM   mcp_request_log
-WHERE  created_at >= :window_start
-  AND  created_at <  :window_end;
-```
+> **Caution:** PGLite opens its data directory at the file level even inside a read-only transaction. A second process must not open the running brain's data directory. The operator decides how to point the export (for example a copy or a read replica).
 
 ---
 
@@ -70,7 +67,7 @@ The reporting window runs from **Saturday 00:00 ET** to **Friday 04:00 ET** (Ame
 | **Readers table** | Gate dated `op=read` lines (status 2xx) | "Fetched" does not mean "used" — the agent may have discarded the content. |
 | **Reads by day** | Gate dated `op=read` lines (status 2xx) | Only dated lines are counted; undated lines are excluded. |
 | **Reads per client per day** | Gate dated `op=read` lines (status 2xx) | Client ids are the gate's configured ids, not human names. |
-| **Most-read pages** | `slug` values on gate `op=read` lines | Only pages named by slug appear; search-type reads have no slug and are not attributed to a specific page. |
+| **Most-read pages** | `slug` values on gate `op=read` lines | Only pages named by slug appear; search-type reads have no slug and are not attributed to a specific page. Note shown next to this panel: "Searches don't name a page, so search reads are not counted here." |
 | **Reads by source** | `source` values on gate `op=read` lines | Sources are kept only when the gate config already grants them. |
 | **Writers** | Serve rows (write tools, success statuses) | Sourced from the serve export, not the gate log. |
 | **Write calls** | Serve rows (write tools, success statuses) | Sourced from the serve export. |
@@ -96,13 +93,15 @@ Configuration is loaded from a JSON file (see `config.example.json`). Key fields
 |-------|---------|
 | `gate_logs` | Paths to rotated gate log files |
 | `serve_rows.command` | Command that emits the JSONL export |
-| `recipients` | Email addresses to send the report to |
-| `from` | Sender address |
+| `to` | Recipient addresses (list) |
+| `cc` | CC recipient addresses (list) |
+| `from_name` | Display name shown as the sender |
+| `sign_off` | Text appended to the report body |
 | `sender` | Sender kind and options (see below) |
 | `host_label` | Display label for the run host |
 | `display_names` | Optional map of client id → display name |
 
-Config keys named like `password`, `secret`, `token`, `api key`, `credential`, or `auth` are **refused** at load time. Placeholder recipients (e.g. `recipient-one@example.invalid`) are refused for the `command` sender.
+Legacy `recipients` is still read as `to`. Config keys named like `password`, `secret`, `token`, `api key`, `credential`, or `auth` are **refused** at load time. Placeholder recipients (e.g. `to-recipient@example.com`, `cc-recipient@example.com`) are refused for the `command` and `agentmail` sender kinds.
 
 Environment variables can override config values at load time (handled by `loadConfig` in `config.ts`):
 
@@ -112,8 +111,13 @@ Environment variables can override config values at load time (handled by `loadC
 | `GBRAIN_READERS_SENDER` | Sender kind |
 | `GBRAIN_READERS_SENDER_COMMAND` | Sender command (JSON argv) |
 | `GBRAIN_READERS_OUT_DIR` | Output directory |
-| `GBRAIN_READERS_RECIPIENTS` | Recipient list |
-| `GBRAIN_READERS_FROM` | From address |
+| `GBRAIN_READERS_TO` | Recipient list (comma-separated) |
+| `GBRAIN_READERS_CC` | CC recipient list (comma-separated) |
+| `GBRAIN_READERS_FROM_NAME` | Display name shown as the sender |
+| `GBRAIN_READERS_SIGN_OFF` | Text appended to the report body |
+| `GBRAIN_READERS_AGENTMAIL_INBOX_ID` | AgentMail inbox id |
+| `GBRAIN_READERS_AGENTMAIL_KEY_FILE` | Path to the AgentMail API key file |
+| `GBRAIN_READERS_AGENTMAIL_API_BASE` | The AgentMail API base URL (https, configured by `sender.api_base`) |
 
 ---
 
@@ -135,11 +139,19 @@ Pipes the MIME message to stdin of any sendmail-compatible program. The program'
 
 **None of these credentials are created by this change.** Each must be provisioned separately by the operator at install time.
 
+### `agentmail`
+
+Sends the report via the AgentMail API. POST `{api base}/v0/inboxes/{inbox_id}/messages/send` with header `Authorization: Bearer <key>` and `Content-Type: application/json`. The JSON body contains `to`, `cc`, `subject`, `text`, `html`. Success is HTTP 200.
+
+The API key is read from the environment variable `AGENTMAIL_API_KEY`, else from the file specified by `sender.key_file` (default `~/.gbrain/serve/agentmail.key`). The key file must be a regular file, mode exactly `0600`, owned by the current user. The key is never logged, printed, or committed.
+
+If sending fails (key unavailable, non-2xx response, network error, timeout) the report is written as `.html`/`.txt`/`.eml` by the file sender in `sender.out_dir` and one stderr line reports only the status code and error class.
+
 ---
 
 ## Email sending status
 
-This change ships **no credential and no sender account**. The `file` sender is the default and requires nothing beyond a writable output directory. Real email sending requires one of the options listed in the Sender kinds table above, provisioned at install by the operator.
+The configured sender is the AgentMail API. The key is placed by the operator at install and is not created by this change. The `file` and `command` senders remain available as alternatives.
 
 ---
 

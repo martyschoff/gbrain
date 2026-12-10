@@ -5,7 +5,9 @@ import { spawn } from 'node:child_process';
 
 export interface Message {
   from: string;
+  fromName?: string;
   to: string[];
+  cc?: string[];
   subject: string;
   html: string;
   text: string;
@@ -90,26 +92,44 @@ function computeBoundary(seed?: string): string {
 }
 
 export function buildMime(message: Message, boundarySeed?: string): string {
-  const { from, to, subject, html, text, date } = message;
+  const { from, fromName, to, cc, subject, html, text, date } = message;
 
   // Validate headers for injection
   const safeFrom = encodeHeaderValue(from);
   const safeTo = encodeHeaderValue(to.join(', '));
   const safeSubject = encodeHeaderValue(subject);
 
+  let safeFromHeader: string;
+  if (fromName) {
+    if (/[\r\n"]/ .test(fromName)) {
+      throw new Error('Header value contains CR, LF, or double-quote');
+    }
+    safeFromHeader = `"${encodeHeaderValue(fromName)}" <${safeFrom}>`;
+  } else {
+    safeFromHeader = safeFrom;
+  }
+
   const messageId = computeMessageId(html, text, subject, from, to);
   const boundary = computeBoundary(boundarySeed);
   const dateStr = formatRFC2822Date(date);
 
   const headers: string[] = [
-    `From: ${safeFrom}`,
+    `From: ${safeFromHeader}`,
     `To: ${safeTo}`,
+  ];
+
+  if (cc && cc.length > 0) {
+    const safeCc = encodeHeaderValue(cc.join(', '));
+    headers.push(`Cc: ${safeCc}`);
+  }
+
+  headers.push(
     `Subject: ${safeSubject}`,
     `Date: ${dateStr}`,
     `Message-ID: ${messageId}`,
     `MIME-Version: 1.0`,
     `Content-Type: multipart/alternative; boundary="${boundary}"`,
-  ];
+  );
 
   const headerBlock = headers.join('\r\n');
 

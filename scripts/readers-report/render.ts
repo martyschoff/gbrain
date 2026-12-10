@@ -4,6 +4,7 @@ export interface RenderOptions {
   hostLabel: string;
   banner?: string;
   bannerFooter?: string;
+  signOff?: string;
 }
 
 function esc(s: string): string {
@@ -290,7 +291,8 @@ function pagesAndSources(data: ReportData): string {
       </tr>
       ${rows.join('\n      ')}
     </table>
-    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">${readsWithoutSlug} reads named no page (searches and similar).</div>`;
+    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">${readsWithoutSlug} reads named no page (searches and similar).</div>
+    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">Searches don't name a page, so search reads are not counted here.</div>`;
   } else {
     pagesHeadingColor = '#6b7480';
     pagesHeadingBorder = '#c9ced4';
@@ -299,7 +301,8 @@ function pagesAndSources(data: ReportData): string {
               <div style="font-size:13px;line-height:18px;font-weight:700;color:#5f6b76;">Not available from current logs</div>
               <div style="font-size:11px;line-height:16px;padding-top:4px;">No log records which page was read.</div>
             </td></tr>
-          </table>`;
+          </table>
+    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">Searches don't name a page, so search reads are not counted here.</div>`;
   }
 
   let sourcesContent: string;
@@ -535,6 +538,9 @@ function footer(options: RenderOptions): string {
   if (options.bannerFooter) {
     content += `<br>\n      <b style="color:#6b4e00;">${esc(options.bannerFooter)}</b>: not measured from any log.`;
   }
+  if (options.signOff) {
+    content += `<br>\n      &mdash; ${esc(options.signOff)}`;
+  }
   return `<tr><td class="px" style="padding:20px 28px 22px 28px;">
     <div style="border-top:1px solid #e3e6ea;padding-top:10px;font-size:11px;line-height:16px;color:#7a848d;">
       ${content}
@@ -700,6 +706,7 @@ export function renderText(data: ReportData, options: RenderOptions): string {
   } else {
     lines.push('  Not available');
   }
+  lines.push(`  Searches don't name a page, so search reads are not counted here.`);
   lines.push('');
 
   // Sources
@@ -773,6 +780,9 @@ export function renderText(data: ReportData, options: RenderOptions): string {
   lines.push('Counted from the gate (port 8767) and serve (port 8766) logs on the 48. Clients shown by name; no addresses, tokens or query text. Standalone launchd job, Fridays 0400 ET.');
   if (options.bannerFooter) {
     lines.push(`${options.bannerFooter}: not measured from any log.`);
+  }
+  if (options.signOff) {
+    lines.push(`\u2014 ${options.signOff}`);
   }
 
   return lines.join('\n');
