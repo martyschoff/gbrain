@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.gbrain.readers-weekly</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__BUN__</string>
+		<string>__REPO__/scripts/readers-report/cli.ts</string>
+		<string>--config</string>
+		<string>__HOME__/.gbrain/readers-report/config.json</string>
+	</array>
+	<!-- launchd uses the machine's local time zone; this must be America/New_York -->
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Weekday</key>
+		<integer>5</integer>
+		<key>Hour</key>
+		<integer>4</integer>
+		<key>Minute</key>
+		<integer>0</integer>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>__REPO__</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>__PATH__</string>
+	</dict>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/com.gbrain.readers-weekly.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/com.gbrain.readers-weekly.err</string>
+	<key>RunAtLoad</key>
+	<false/>
+</dict>
+</plist>
