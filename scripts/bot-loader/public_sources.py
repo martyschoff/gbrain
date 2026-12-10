@@ -665,6 +665,8 @@ def build_public_pages(
     if fleet and "fleet" in cfg:
         import public_fleet
         raw_fleet_pages, fleet_report = public_fleet.build_fleet_pages(cfg, roots)
+        if fleet_report.get("fleet_source") == "missing_root":
+            skipped_missing += 1
         max_total = cfg["limits"]["max_total_bytes"]
         for ppath in sorted(raw_fleet_pages.keys()):
             pbytes = raw_fleet_pages[ppath]

@@ -2,7 +2,7 @@
  * CLI: Export serve mcp_request_log rows as JSON Lines to stdout.
  *
  * Usage:
- *   bun scripts/readers-report/cli-serve-export.ts [--days 7] [--now ISO_UTC]
+ *   bun scripts/readers-report/cli-serve-export.ts [--days 14] [--now ISO_UTC]
  *
  * Connection: set GBRAIN_READERS_DB env var to either:
  *   - A postgres:// or postgresql:// URL (uses Bun.SQL)
@@ -25,7 +25,7 @@ import {
 } from './serve-export.ts';
 
 function parseArgs(argv: string[]): { days: number; nowMs: number } {
-  let days = 7;
+  let days = 14;
   let nowMs = Date.now();
 
   for (let i = 0; i < argv.length; i++) {

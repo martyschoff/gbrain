@@ -34,7 +34,7 @@ The original `METHOD PATH client=NAME status=NNN` prefix is unchanged and always
 
 ### Serve rows export (JSONL)
 
-Writer and reader identity comes from the `mcp_request_log` table. The export is `scripts/readers-report/cli-serve-export.ts` (the readable SQL is in `scripts/readers-report/serve-export.sql`). It runs `BEGIN READ ONLY`, checks `current_setting('transaction_read_only')` is `on`, runs the SELECT of the five columns for the past 7 days (parameterised, half-open window), and always ends with `ROLLBACK`.
+Writer and reader identity comes from the `mcp_request_log` table. The export is `scripts/readers-report/cli-serve-export.ts` (the readable SQL is in `scripts/readers-report/serve-export.sql`). It runs `BEGIN READ ONLY`, checks `current_setting('transaction_read_only')` is `on`, runs the SELECT of the five columns for the past 14 days (parameterised, half-open window), and always ends with `ROLLBACK`. The serve export must cover at least 14 days because the report compares with the previous week, whose start is about 13 days before a Friday 04:00 run. The default `--days` value is 14.
 
 Connection is only via the environment variable `GBRAIN_READERS_DB`: a `postgres://` URL (used via `Bun.SQL`) or a PGLite data directory (optionally prefixed `pglite:`).
 

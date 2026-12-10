@@ -80,16 +80,21 @@ def build_fleet_pages(cfg: Dict[str, Any], roots: Dict[str, str]) -> Tuple[Dict[
     pages = {}
     
     fleet_cfg = cfg["fleet"]
-    root = roots[fleet_cfg["root"]]
-    models_file_path = os.path.join(root, fleet_cfg["models_file"])
     
-    try:
-        with open(models_file_path, "r", encoding="utf-8") as f:
-            text = f.read()
-    except (FileNotFoundError, IOError):
-        report["fleet_source"] = "missing"
-        # Still generate the plan page
+    if fleet_cfg.get("root") not in roots:
+        report["fleet_source"] = "missing_root"
         text = ""
+    else:
+        root = roots[fleet_cfg["root"]]
+        models_file_path = os.path.join(root, fleet_cfg["models_file"])
+        
+        try:
+            with open(models_file_path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except (FileNotFoundError, IOError):
+            report["fleet_source"] = "missing"
+            # Still generate the plan page
+            text = ""
     
     machines, parsed_aliases = parse_fleet_models_and_aliases(text)
     

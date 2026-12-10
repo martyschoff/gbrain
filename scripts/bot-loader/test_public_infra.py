@@ -99,7 +99,7 @@ REDACT_ROWS = [
 DENY_ROWS = [
     {
         "in": "smbclient to the mlsfs tailnet name reaches port 445 but anonymous",
-        "hits": ["smb_share"],
+        "hits": ["port_words", "smb_share"],
     },
     {
         "in": "Ports treated as taken on mlsfs: **445, 8124, 8125, 8131, 8765, 11434, 11500**.",
@@ -115,7 +115,7 @@ DENY_ROWS = [
     },
     {
         "in": "Ollama front-end proxy on port 11500 (Tailscale:",
-        "hits": [],
+        "hits": ["port_words"],
     },
     {
         "in": "Share the book with a friend.",

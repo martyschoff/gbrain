@@ -8,7 +8,7 @@ export class KeyError extends Error {
 export interface KeyDeps {
   env: Record<string, string | undefined>;
   uid?: number;
-  stat?: (p: string) => { mode: number; uid: number; isFile(): boolean };
+  stat?: (p: string) => { mode: number; uid: number; isFile(): boolean; isSymbolicLink(): boolean };
   readFile?: (p: string) => string;
 }
 
@@ -22,8 +22,8 @@ export function loadAgentMailKey(keyFile: string, deps: KeyDeps): string {
   // 2. Fall back to file
   const statFn = deps.stat ?? ((p: string) => {
     const fs = require('node:fs');
-    const st = fs.statSync(p);
-    return { mode: st.mode, uid: st.uid, isFile: () => st.isFile() };
+    const st = fs.lstatSync(p);
+    return { mode: st.mode, uid: st.uid, isFile: () => st.isFile(), isSymbolicLink: () => st.isSymbolicLink() };
   });
 
   const readFileFn = deps.readFile ?? ((p: string) => {
@@ -33,15 +33,22 @@ export function loadAgentMailKey(keyFile: string, deps: KeyDeps): string {
 
   const currentUid = deps.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0);
 
-  let st: { mode: number; uid: number; isFile(): boolean };
+  let st: { mode: number; uid: number; isFile(): boolean; isSymbolicLink(): boolean };
   try {
     st = statFn(keyFile);
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('ENOENT') || msg.includes('no such file')) {
+    const code = (err as { code?: string }).code;
+    if (code === 'ENOENT') {
       throw new KeyError('key file missing');
     }
-    throw new KeyError('key file missing');
+    if (code === 'EACCES' || code === 'EPERM') {
+      throw new KeyError('key file unreadable');
+    }
+    throw new KeyError('key file unreadable');
+  }
+
+  if (st.isSymbolicLink()) {
+    throw new KeyError('key file is a symlink');
   }
 
   if (!st.isFile()) {
@@ -60,8 +67,11 @@ export function loadAgentMailKey(keyFile: string, deps: KeyDeps): string {
   try {
     content = readFileFn(keyFile);
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new KeyError('key file missing');
+    const code = (err as { code?: string }).code;
+    if (code === 'ENOENT') {
+      throw new KeyError('key file missing');
+    }
+    throw new KeyError('key file unreadable');
   }
 
   const trimmed = content.trim();

@@ -103,7 +103,28 @@ function validateOptionalString(val: unknown, fieldName: string, maxLen: number 
   if (CONTROL_RE.test(val)) {
     throw new ConfigError(`Invalid characters in field: ${fieldName}`);
   }
+  if (fieldName === 'from_name' && val.includes('"')) {
+    throw new ConfigError('Invalid characters in field: from_name');
+  }
   return val;
+}
+
+function validateKeyFilePath(val: string): void {
+  if (typeof val !== 'string' || val.length === 0) {
+    throw new ConfigError('sender.key_file must be a file path');
+  }
+  if (/^(am_|sk-|gbft_)/.test(val)) {
+    throw new ConfigError('sender.key_file must be a file path');
+  }
+  if (!val.includes('/') && val.length >= 32 && /^[A-Za-z0-9_\-]+$/.test(val)) {
+    throw new ConfigError('sender.key_file must be a file path');
+  }
+  if (!/^(~\/|\/|\.\/|\.\.\/)/.test(val) && !val.includes('/')) {
+    throw new ConfigError('sender.key_file must be a file path');
+  }
+  if (/\s/.test(val) || /[\x00-\x1f\x7f]/.test(val)) {
+    throw new ConfigError('sender.key_file must be a file path');
+  }
 }
 
 function validateEmailList(addrs: string[], fieldName: string): void {
@@ -328,6 +349,7 @@ export function parseConfig(
     if (!sender.key_file) {
       sender.key_file = '~/.gbrain/serve/agentmail.key';
     }
+    validateKeyFilePath(sender.key_file);
     sender.key_file = expandTilde(sender.key_file, env);
     if (!sender.api_base) {
       sender.api_base = buildDefaultApiBase();
@@ -363,6 +385,10 @@ export function parseConfig(
   let display_names: Record<string, string> = {};
   if (typeof obj.display_names === 'object' && obj.display_names !== null && !Array.isArray(obj.display_names)) {
     display_names = obj.display_names as Record<string, string>;
+  }
+
+  if (sender.key_file !== undefined) {
+    validateKeyFilePath(sender.key_file);
   }
 
   return {

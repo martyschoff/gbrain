@@ -740,7 +740,7 @@ export function renderText(data: ReportData, options: RenderOptions): string {
   }
   lines.push('');
 
-  // Unread pages
+  // Not opened by name
   if (availability.writtenPages) {
     lines.push('Not opened by name');
     lines.push('-'.repeat(60));
