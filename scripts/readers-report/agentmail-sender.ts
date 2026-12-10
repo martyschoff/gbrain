@@ -87,8 +87,15 @@ export class AgentMailSender implements Sender {
     } catch (err: unknown) {
       const reason = err instanceof KeyError ? err.message : 'unknown';
       const stderrFn = this.deps.stderr ?? ((line: string) => process.stderr.write(line + '\n'));
-      stderrFn(`readers-report: agentmail send failed: key unavailable (${reason}); wrote fallback files`);
-      return this.fallbackSender.send(message);
+      try {
+        const result = await this.fallbackSender.send(message);
+        stderrFn(`readers-report: agentmail send failed: key unavailable (${reason}); wrote fallback files`);
+        return result;
+      } catch (fallbackErr: unknown) {
+        const fallbackClassName = fallbackErr instanceof Error ? fallbackErr.constructor.name : 'UnknownError';
+        stderrFn(`readers-report: agentmail send failed: key unavailable (${reason}); fallback file write failed (${fallbackClassName})`);
+        throw fallbackErr;
+      }
     }
 
     const apiBase = this.options.apiBase ?? DEFAULT_API_BASE;
@@ -146,8 +153,14 @@ export class AgentMailSender implements Sender {
     // Failure path: fallback to files
     const stderrFn = this.deps.stderr ?? ((line: string) => process.stderr.write(line + '\n'));
     const statusStr = httpStatus !== null ? String(httpStatus) : 'none';
-    stderrFn(`readers-report: agentmail send failed status=${statusStr} error=${errorClassName}; wrote fallback files`);
-
-    return this.fallbackSender.send(message);
+    try {
+      const result = await this.fallbackSender.send(message);
+      stderrFn(`readers-report: agentmail send failed status=${statusStr} error=${errorClassName}; wrote fallback files`);
+      return result;
+    } catch (fallbackErr: unknown) {
+      const fallbackClassName = fallbackErr instanceof Error ? fallbackErr.constructor.name : 'UnknownError';
+      stderrFn(`readers-report: agentmail send failed status=${statusStr} error=${errorClassName}; fallback file write failed (${fallbackClassName})`);
+      throw fallbackErr;
+    }
   }
 }
