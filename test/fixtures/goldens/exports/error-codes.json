@@ -839,6 +839,7 @@
     "source_changed",
     "source_id_taken",
     "source_mismatch",
+    "source_name_taken",
     "source_not_ready",
     "source_pages_remain",
     "source_profile_no_backfill",
