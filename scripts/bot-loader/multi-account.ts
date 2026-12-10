@@ -63,7 +63,7 @@ interface ParsedManifest {
   files: Record<string, ListedFile>;
 }
 
-const MANIFEST_KEYS = new Set(['version', 'bot_name', 'bot_id', 'account', 'exported_at', 'files']);
+const MANIFEST_KEYS = new Set(['version', 'bot_name', 'bot_id', 'account', 'exported_at', 'files', 'last_timestamp_ms', 'carried_forward']);
 const FILE_KEYS = new Set(['size', 'sha256']);
 
 function emptySummary(account: string, bot: string, source: string): BotSummary {
@@ -112,6 +112,7 @@ export function isNewYorkExportTime(value: string): boolean {
 
 function allowedRel(rel: string): boolean {
   if (rel === 'profile.json' || rel === 'memory.md' || rel === 'routines.md') return true;
+  if (rel === 'chat_digest.md') return true;
   if (/^skills\/[a-z0-9][a-z0-9_-]{0,63}\.md$/.test(rel)) return true;
   return /^notes\/[a-z0-9][a-z0-9._-]{0,63}\.(?:md|txt|json)$/.test(rel);
 }
@@ -195,6 +196,8 @@ function parseManifest(raw: Buffer, folder: string, account: string): { ok: true
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { ok: false, reason: 'bad manifest' };
   const row = parsed as Record<string, unknown>;
   if (Object.keys(row).some((key) => !MANIFEST_KEYS.has(key))) return { ok: false, reason: 'bad manifest' };
+  if ('last_timestamp_ms' in row && (typeof row.last_timestamp_ms !== 'number' || !Number.isFinite(row.last_timestamp_ms))) return { ok: false, reason: 'bad manifest' };
+  if ('carried_forward' in row && typeof row.carried_forward !== 'boolean') return { ok: false, reason: 'bad manifest' };
   if (row.version !== 1) return { ok: false, reason: 'bad manifest' };
   if (typeof row.bot_name !== 'string' || row.bot_name.trim() === '' || row.bot_name.length > 200) return { ok: false, reason: 'bad manifest' };
   if (row.bot_id !== folder || typeof row.account !== 'string') return { ok: false, reason: 'bad manifest' };
@@ -486,6 +489,11 @@ export function planExportRoots(roots: ExportRootConfig[], opts: PlanOptions): P
         continue;
       }
       if (!botInfo.isDirectory()) continue;
+      try {
+        lstatSync(join(botDir, 'manifest.json'));
+      } catch {
+        continue; // account-level folder, not a bot
+      }
       if (!BOT_SLUG.test(entry.name)) {
         warnings.push(`export ${root.account}: bad folder name`);
         continue;

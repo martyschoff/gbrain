@@ -311,6 +311,95 @@ describe('multi-account drops', () => {
     expect(puts.map((put) => put.slug)).toContain('account-a/bot-a/profile');
   });
 
+  test('v2 manifest keys last_timestamp_ms and carried_forward are accepted, wrong types and other unknown keys are rejected', async () => {
+    const home1 = temp('gbrain-export-timestamp-');
+    const share1 = join(home1, 'share');
+    const dir1 = join(share1, 'drops', '_box-export', 'bot-a');
+    writeBot(dir1, 'account-a', 'bot-a', goodFiles('bot-a'), (manifest) => {
+      manifest.last_timestamp_ms = 1700000000000;
+      manifest.carried_forward = false;
+    });
+    const { brain, puts } = fakeBrain();
+    const result1 = await run(configFor(home1, share1, [roots(share1)[0]!]), brain);
+    expect(result1.exitCode).toBe(0);
+    expect(result1.summaryText).not.toContain('bad manifest');
+    expect(puts.map(p => p.slug)).toContain('account-a/bot-a/memory');
+
+    const home2 = temp('gbrain-export-timestamp2-');
+    const share2 = join(home2, 'share');
+    const dir2 = join(share2, 'drops', '_box-export', 'bot-a');
+    writeBot(dir2, 'account-a', 'bot-a', goodFiles('bot-a'), (manifest) => {
+      manifest.last_timestamp_ms = '1700000000000'; // string
+    });
+    const { brain: brain2, puts: puts2 } = fakeBrain();
+    const result2 = await run(configFor(home2, share2, [roots(share2)[0]!]), brain2);
+    expect(result2.exitCode).toBe(0);
+    expect(result2.summaryText).toContain('bad manifest');
+    expect(puts2).toHaveLength(0);
+
+    const home3 = temp('gbrain-export-carried-');
+    const share3 = join(home3, 'share');
+    const dir3 = join(share3, 'drops', '_box-export', 'bot-a');
+    writeBot(dir3, 'account-a', 'bot-a', goodFiles('bot-a'), (manifest) => {
+      manifest.carried_forward = 'false'; // string
+    });
+    const { brain: brain3, puts: puts3 } = fakeBrain();
+    const result3 = await run(configFor(home3, share3, [roots(share3)[0]!]), brain3);
+    expect(result3.exitCode).toBe(0);
+    expect(result3.summaryText).toContain('bad manifest');
+    expect(puts3).toHaveLength(0);
+
+    const home4 = temp('gbrain-export-combo-');
+    const share4 = join(home4, 'share');
+    const dir4 = join(share4, 'drops', '_box-export', 'bot-a');
+    writeBot(dir4, 'account-a', 'bot-a', goodFiles('bot-a'), (manifest) => {
+      manifest.last_timestamp_ms = 1;
+      manifest.carried_forward = true;
+      manifest.extra = 'nope';
+    });
+    const { brain: brain4, puts: puts4 } = fakeBrain();
+    const result4 = await run(configFor(home4, share4, [roots(share4)[0]!]), brain4);
+    expect(result4.exitCode).toBe(0);
+    expect(result4.summaryText).toContain('bad manifest');
+    expect(puts4).toHaveLength(0);
+  });
+
+  test('a bot manifest listing chat_digest.md is accepted and ingested', async () => {
+    const home1 = temp('gbrain-chat-digest-');
+    const share1 = join(home1, 'share');
+    const dir1 = join(share1, 'drops', '_box-export', 'bot-a');
+    writeBot(dir1, 'account-a', 'bot-a', { ...goodFiles('bot-a'), 'chat_digest.md': '# Chat digest\n' }, (manifest) => {
+      manifest.last_timestamp_ms = 5;
+      manifest.carried_forward = true;
+    });
+    const { brain, puts } = fakeBrain();
+    const result1 = await run(configFor(home1, share1, [roots(share1)[0]!]), brain);
+    expect(result1.exitCode).toBe(0);
+    expect(result1.summaryText).not.toContain('bad manifest');
+    expect(puts.map(p => p.slug)).toContain('account-a/bot-a/memory');
+    expect(puts.map(p => p.slug)).toContain('account-a/bot-a/chat-digest');
+  });
+
+  test('folders without a manifest are skipped quietly, a folder with a bad manifest still warns', async () => {
+    const home = temp('gbrain-skip-bad-');
+    const share = join(home, 'share');
+    const drop = join(share, 'drops', '_box-export');
+    write(join(drop, 'bots', 'x.md'), 'bots');
+    write(join(drop, 'projects', 'x.md'), 'projects');
+    write(join(drop, 'email', 'x.md'), 'email');
+    writeBot(join(drop, 'bot-a'), 'account-a', 'bot-a', goodFiles('bot-a'));
+    mkdirSync(join(drop, 'bot-b'));
+    write(join(drop, 'bot-c', 'manifest.json'), '{}');
+    const { brain, puts } = fakeBrain();
+    const result = await run(configFor(home, share, [roots(share)[0]!]), brain);
+    expect(result.summaryText).not.toContain('export account-a/bots');
+    expect(result.summaryText).not.toContain('export account-a/projects');
+    expect(result.summaryText).not.toContain('export account-a/email');
+    expect(result.summaryText).not.toContain('export account-a/bot-b');
+    expect(result.summaryText).toContain('export account-a/bot-c: bad manifest');
+    expect(puts.map(p => p.slug)).toContain('account-a/bot-a/memory');
+  });
+
   test('an unknown manifest key imports nothing from that folder', async () => {
     const home = temp('gbrain-export-extra-');
     const share = join(home, 'share');
@@ -642,6 +731,12 @@ describe('multi-account drops', () => {
     const manifest = JSON.parse(readFileSync(join(out, 'bot-a/manifest.json'), 'utf8')) as { exported_at: string; account: string };
     expect(manifest.account).toBe('account-a');
     expect(isNewYorkExportTime(manifest.exported_at)).toBe(true);
+    // Re-stamp the manifest to use the fixed STAMP value to avoid staleness
+    const manifestPath = join(out, 'bot-a/manifest.json');
+    const manifestContent = readFileSync(manifestPath, 'utf-8');
+    const manifestObj = JSON.parse(manifestContent);
+    manifestObj.exported_at = STAMP;
+    writeFileSync(manifestPath, JSON.stringify(manifestObj) + '\n', 'utf-8');
     const { brain, puts } = fakeBrain();
     const loaded = await run(configFor(home, share, [roots(share)[0]!]), brain);
     expect(loaded.exitCode).toBe(0);
