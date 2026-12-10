@@ -11,6 +11,7 @@ name, bot id, account, an America/New_York export time, and the size and sha256
 of every other file. The account-level files are chat_digest.md, email/email-digest.md,
 email/email-index.csv, email/vip-senders.json, model-usage/<YYYY-MM-DD>.csv,
 projects/<slug>.md, projects/unassigned.md, project-map.json, and summary-cache/*.
+Entity pages (entity_pages.py) go in bots/, machines/, models/, routines/ and repos/.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ from vip_export import VIP_EXPORT_PATH
 import run_lock
 import run_log
 import export_v2
+import entity_pages
 import chat_digest
 import email_digest
 import csv, io
@@ -450,6 +452,9 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp)
                 missing_note = " missing=1" if missing else ""
                 sys.stdout.write("dry-run bot %s files=%s secrets_skipped=%s lines_dropped=%s%s\n" % (name, len(files) - 1 if files is not None and "manifest.json" in files else 0, secrets, dropped, missing_note))
+            entity_files, entity_report = entity_pages.build_entity_pages(bots, cfg, cfg.get("entity_profile_only_bots") or ())
+            for line in entity_pages.summary_lines(entity_report):
+                sys.stdout.write("dry-run " + line + "\n")
             _rl("ok")
             return 0
         now = datetime.now(timezone.utc)
@@ -488,6 +493,7 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=v2.bot_files.get(name), extra_meta=v2.bot_meta.get(name))
                 content_count = 0 if files is None else len(files) - (1 if "manifest.json" in files else 0)
                 built.append((name, files, content_count, secrets, dropped, missing))
+            entity_files, entity_report = entity_pages.build_entity_pages(bots, cfg, cfg.get("entity_profile_only_bots") or ())
             parent = os.path.dirname(os.path.abspath(out_dir)) or "."
             os.makedirs(parent, exist_ok=True)
             staging = tempfile.mkdtemp(prefix=".box-export.", dir=parent)
@@ -520,6 +526,8 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                         all_files[name + "/" + rel] = payload
                 for rel, payload in v2.account_files.items():
                     all_files[rel] = payload
+                for rel, payload in entity_files.items():
+                    all_files[rel] = payload
                 zip_size = export_v2.zip_size(all_files)
                 if zip_size > export_v2.ZIP_CAP and "email/email-index.csv" in all_files:
                     # parse and trim email index
@@ -540,6 +548,12 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 # stage account files
                 for rel, payload in v2.account_files.items():
                     dest = os.path.join(staging, rel)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with open(dest, "wb") as handle:
+                        handle.write(payload)
+                # stage entity files
+                for rel, payload in entity_files.items():
+                    dest = os.path.join(staging, *rel.split("/"))
                     os.makedirs(os.path.dirname(dest), exist_ok=True)
                     with open(dest, "wb") as handle:
                         handle.write(payload)
@@ -581,6 +595,8 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 carried_note = " carried=1" if _files is not None and "manifest.json" in _files and json.loads(_files["manifest.json"].decode("utf-8")).get("carried_forward") else ""
                 sys.stdout.write("bot %s files=%s secrets_skipped=%s lines_dropped=%s%s%s\n" % (name, copied, secrets, dropped, missing_note, carried_note))
             sys.stdout.write("account files=%d calls=%d stale=%d\n" % (len(account_files), v2.calls, len(v2.stale)))
+            for line in entity_pages.summary_lines(entity_report):
+                sys.stdout.write(line + "\n")
             carried = sum(1 for _n, _f, *_rest in built if _f is not None and "manifest.json" in _f and json.loads(_f["manifest.json"].decode()).get("carried_forward"))
             secrets = sum(s for _n, _f, _c, s, *r in built)
             missing = sum(1 for _n, _f, _c, _s, _d, m in built if m)
