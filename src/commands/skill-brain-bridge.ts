@@ -11,7 +11,7 @@
  *   3. Local direct engine: opens the configured engine once, runs ops with
  *      trusted local OperationContext, and always disposes + disconnects cleanly.
  */
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import { isThinClient, loadConfig, toEngineConfig, type GBrainConfig } from '../core/config.ts';
@@ -505,6 +505,7 @@ export async function provisionSkillSource(
 
   if (!existing) {
     if (!brain.enabled) await assertSourceNameFree(engine, sourceId, sourceName);
+    const rootExistedBefore = existsSync(resolve(plannedRoot));
     root = ensureSafeRootDir(plannedRoot);
     if (brain.enabled) {
       await runManagedSourceLifecycle(engine, {
@@ -518,10 +519,18 @@ export async function provisionSkillSource(
       const [row] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', [sourceId]);
       incarnation = row!.incarnation;
     } else {
-      const [inserted] = await engine.executeRaw<{ incarnation: string }>(
-        'INSERT INTO sources(id, name, local_path, config) VALUES($1, $2, $3, $4::text::jsonb) RETURNING incarnation',
-        [sourceId, sourceName, root, JSON.stringify(configObj)],
-      ).catch((error: unknown) => refuseSourceNameRace(engine, error, sourceId, sourceName));
+      let inserted: { incarnation: string } | undefined;
+      try {
+        [inserted] = await engine.executeRaw<{ incarnation: string }>(
+          'INSERT INTO sources(id, name, local_path, config) VALUES($1, $2, $3, $4::text::jsonb) RETURNING incarnation',
+          [sourceId, sourceName, root, JSON.stringify(configObj)],
+        );
+      } catch (error) {
+        if (!rootExistedBefore) {
+          try { rmdirSync(root); } catch { /* keep a root that is not empty or already gone */ }
+        }
+        await refuseSourceNameRace(engine, error, sourceId, sourceName);
+      }
       incarnation = inserted!.incarnation;
     }
     createdSource = true;
