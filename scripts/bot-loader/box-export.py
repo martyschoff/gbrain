@@ -37,6 +37,8 @@ import run_log
 import export_v2
 import entity_pages
 import chat_digest
+import public_sources
+import public_infra
 import email_digest
 import csv, io
 from zoneinfo import ZoneInfo
@@ -441,6 +443,18 @@ def write_root_zip(out_dir: str, zip_path: str) -> tuple[int, int]:
         raise
 
 
+def build_public(cfg):
+    """Public project pages; opt-in through the export config key public_projects."""
+    setting = cfg.get("public_projects")
+    if not setting:
+        return {}, None
+    path = None if setting is True else os.path.expanduser(str(setting))
+    try:
+        return public_sources.build_public_pages(public_sources.load_config(path))
+    except (ValueError, OSError) as error:
+        raise SystemExit("config: public_projects: %s" % error)
+
+
 def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
     stamp = ny_stamp()
     _start = run_log.now_et()
@@ -455,6 +469,10 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             entity_files, entity_report = entity_pages.build_entity_pages(bots, cfg, cfg.get("entity_profile_only_bots") or ())
             for line in entity_pages.summary_lines(entity_report):
                 sys.stdout.write("dry-run " + line + "\n")
+            public_files, public_report = build_public(cfg)
+            if public_report is not None:
+                for line in public_sources.summary_lines(public_report):
+                    sys.stdout.write("dry-run " + line + "\n")
             _rl("ok")
             return 0
         now = datetime.now(timezone.utc)
@@ -494,6 +512,7 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 content_count = 0 if files is None else len(files) - (1 if "manifest.json" in files else 0)
                 built.append((name, files, content_count, secrets, dropped, missing))
             entity_files, entity_report = entity_pages.build_entity_pages(bots, cfg, cfg.get("entity_profile_only_bots") or ())
+            public_files, public_report = build_public(cfg)
             parent = os.path.dirname(os.path.abspath(out_dir)) or "."
             os.makedirs(parent, exist_ok=True)
             staging = tempfile.mkdtemp(prefix=".box-export.", dir=parent)
@@ -528,6 +547,8 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                     all_files[rel] = payload
                 for rel, payload in entity_files.items():
                     all_files[rel] = payload
+                for rel, payload in public_files.items():
+                    all_files[rel] = payload
                 zip_size = export_v2.zip_size(all_files)
                 if zip_size > export_v2.ZIP_CAP and "email/email-index.csv" in all_files:
                     # parse and trim email index
@@ -557,6 +578,12 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                     os.makedirs(os.path.dirname(dest), exist_ok=True)
                     with open(dest, "wb") as handle:
                         handle.write(payload)
+                # stage public project files
+                for rel, payload in public_files.items():
+                    dest = os.path.join(staging, *rel.split("/"))
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with open(dest, "wb") as handle:
+                        handle.write(payload)
                 with open(os.path.join(staging, "EXPORTED_AT"), "w", encoding="utf-8") as handle:
                     handle.write(stamp + "\n")
                 # check for secret hits
@@ -565,6 +592,12 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 if hits:
                     sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
                     _rl("failed", "secret_guard")
+                    return 7
+                # public pages: host, URL, IP and drive-path rules on the staged tree (fail closed)
+                public_hits = public_infra.scan_tree(os.path.join(staging, "public")) if public_files else []
+                if public_hits:
+                    sys.stderr.write("refusing: infra rule hit in staged public pages (%d files)\n" % len({h[0] for h in public_hits}))
+                    _rl("failed", "public_infra_guard")
                     return 7
                 # swap
                 backup = out_dir + ".bak"
@@ -597,11 +630,16 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             sys.stdout.write("account files=%d calls=%d stale=%d\n" % (len(account_files), v2.calls, len(v2.stale)))
             for line in entity_pages.summary_lines(entity_report):
                 sys.stdout.write(line + "\n")
+            if public_report is not None:
+                for line in public_sources.summary_lines(public_report):
+                    sys.stdout.write(line + "\n")
             carried = sum(1 for _n, _f, *_rest in built if _f is not None and "manifest.json" in _f and json.loads(_f["manifest.json"].decode()).get("carried_forward"))
             secrets = sum(s for _n, _f, _c, s, *r in built)
             missing = sum(1 for _n, _f, _c, _s, _d, m in built if m)
             added = len(account_files) + sum((len(_f) if _f else 0) for _n, _f, *_r in built)
-            _rl("ok", added=added, updated=carried, skipped=secrets + missing + len(v2.stale))
+            added += len(public_files)
+            dropped_public = len(public_report["dropped"]) if public_report is not None else 0
+            _rl("ok", added=added, updated=carried, skipped=secrets + missing + len(v2.stale) + dropped_public)
             return 0
         finally:
             run_lock.release(lock)

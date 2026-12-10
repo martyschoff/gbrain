@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "visibility": "world",
+  "allow_groups": ["kidbooks", "games", "dev", "travel", "fleet"],
+  "deny_groups": ["finance-data", "finance-feeds", "home-cameras", "data-broker-opt-out", "family", "health"],
+  "roots": {
+    "workspace": null,
+    "personalgrok": null
+  },
+  "limits": {
+    "max_file_bytes": 30000,
+    "max_total_bytes": 1000000,
+    "max_dropped_lines": 8
+  },
+  "deny_paths": [
+    "*family-photos*",
+    "*private*",
+    "*reference-photos*",
+    "*camera*",
+    "*finance-feeds*",
+    "*data-broker*",
+    "*opt-out*",
+    "*optout*",
+    "*holdings*",
+    "*portfolio*",
+    "*brokerage*",
+    "*medical*",
+    "*health*",
+    "*doctor*",
+    "*.env*",
+    "*secret*",
+    "*token*",
+    "*credential*",
+    "*password*",
+    "*venv*",
+    "*node_modules*",
+    "*site-packages*",
+    "*rejects*",
+    "*staging*",
+    "*email*",
+    "*inbox*",
+    "*real-samples*",
+    "*homeydata*",
+    "*location*"
+  ],
+  "deny_page_content": [
+    {"label": "topic_camera", "regex": "(?i)\\b(?:cctv|nvr|doorbell|surveillance|ip cam(?:era)?s?|security cam(?:era)?s?|home cam(?:era)?s?|camera feeds?)\\b"},
+    {"label": "topic_data_broker", "regex": "(?i)\\bdata[- ]?brokers?\\b"},
+    {"label": "topic_finance_data", "regex": "(?i)\\b(?:snowball analytics|schwab|fidelity|vanguard|robinhood|etoro|brokerage accounts?|account balances?|portfolio holdings?|tax returns?)\\b"},
+    {"label": "topic_finance_feeds_cfg", "regex": "(?i)\\b(?:cfo|finance)[ _-]?bot\\b.{0,40}\\bfeeds?\\b"},
+    {"label": "topic_health", "regex": "(?i)\\b(?:(?:my|his|her|their|martin's|family|patient's)\\s+(?:diagnosis|medications?|prescriptions?|surgery|illness|cancer|medical (?:history|records?))|medical records?|health records?|health insurance)\\b"},
+    {"label": "topic_family_private", "regex": "(?i)\\b(?:social security|ssn|custody|divorce|funeral|obituary)\\b"}
+  ],
+  "deny_line_content": [
+    {"label": "family_photos", "regex": "(?i)\\bfamily[- ]photos?\\b"},
+    {"label": "camera_photo_files", "regex": "(?i)\\bIMG_\\d{3,6}\\b"},
+    {"label": "postal_us", "regex": "\\b[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?\\b"},
+    {"label": "postal_word", "regex": "\\b(?:zip|postal)(?:\\s+code)?\\s*[:#]?\\s*\\d{5}\\b"},
+    {"label": "postal_ca", "regex": "\\b[A-Z]\\d[A-Z][ -]?\\d[A-Z]\\d\\b"},
+    {"label": "uuid_id", "regex": "(?i)\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b"},
+    {"label": "machine_id_word", "regex": "(?i)\\bmachine[ _-]?id\\b"},
+    {"label": "windows_path", "regex": "(?i)\\b[A-Z]:[\\\\/]+users[\\\\/]"},
+    {"label": "user_home_path", "regex": "/(?:Users|home)/[A-Za-z0-9._-]+"}
+  ],
+  "sources": [
+    {"id": "goldie-lost-ball", "group": "kidbooks", "title": "Goldie: The Lost Ball (picture book)", "root": "workspace", "base": "kidbooks-stories-my-mother", "repo": null, "include": ["goldie/lostball-book/APPROVED-TEXT-EDITS.md", "goldie/lostball-book/RESULTS.md", "goldie/lostball-act1/RESULTS.md", "goldie/soccerball/RESULTS-scene-pitch.md", "goldie/soccerball/cover/RESULTS.md", "goldie/character/RESULTS.md", "goldie/character/RESULTS-girls.md", "goldie/LOCKS-girls.md", "goldie/lostball-book/work/text-v4/V4-NOTES.md"], "exclude": ["**/rejects/**", "**/*staging*/**"]},
+    {"id": "zen-picture-books", "group": "kidbooks", "title": "Zen picture books (Chasing Squirrels and related)", "root": "workspace", "base": "kidbooks-stories-my-mother", "repo": null, "include": ["zen/squirrels-book/acts/ACTS-TEXT.md", "zen/squirrels-book/drafts/TEXT-DRAFT.md", "zen/squirrels-book/**/RESULTS*.md", "zen/LOCKS-zen.md", "zen/character/RESULTS.md", "zen/sofa-window/RESULTS.md"], "exclude": ["**/rejects/**", "**/*staging*/**"]},
+    {"id": "fables-books", "group": "kidbooks", "title": "Fables picture books (story text)", "root": "workspace", "base": "kidbooks-stories-my-mother", "repo": null, "include": ["FABLES-README.md", "fables-export/books/*/github-build/content/story.md"], "exclude": []},
+    {"id": "mycartoons", "group": "kidbooks", "title": "mycartoons: Lingle Bear", "root": "workspace", "base": "mycartoons/linglebear-plugin-solar", "repo": null, "include": ["assets/lb1/scripts/linglebearvoice.md", "assets/lb1/scripts/linglebear-inventory.md", "README-next-take.md"], "exclude": []},
+    {"id": "kidbooks-wiki-notes", "group": "kidbooks", "title": "Wiki topic pages for children's books and cartoons", "root": "workspace", "base": "wiki", "repo": null, "include": ["topic-childrens-books.md", "topic-mycartoons.md", "topic-livingbooks.md"], "exclude": []},
+    {"id": "tareborn", "group": "games", "title": "Tareborn (game design)", "root": "workspace", "base": "designer-tareborn", "repo": null, "include": ["DESIGN.md", "FACTS.md", "faq.txt", "get-started.txt"], "exclude": []},
+    {"id": "war1gus-warcraft1", "group": "games", "title": "Warcraft 1 on War1gus (setup, mod and add-on design)", "root": "workspace", "base": "warcraft1", "repo": null, "include": ["design-outline.md", "addon-outline.md", "facts-pack.md", "questions-draft.md"], "exclude": []},
+    {"id": "war1gus-designer", "group": "games", "title": "War1gus designer docs", "root": "workspace", "base": "designer-war1gus-v2", "repo": null, "include": ["DESIGN.md", "FACTS.md"], "exclude": []},
+    {"id": "war1gus-personalgrok", "group": "games", "title": "War1gus docs in personalgrok", "root": "personalgrok", "base": "games/warcraft1", "repo": "https://github.com/martyschoff/personalgrok/tree/main/games/warcraft1", "include": ["README.md", "STATUS.md", "docs/*.md"], "exclude": []},
+    {"id": "total-annihilation", "group": "games", "title": "Total Annihilation (setup and design)", "root": "workspace", "base": "total-annihilation", "repo": null, "include": ["design-outline.md"], "exclude": []},
+    {"id": "total-annihilation-personalgrok", "group": "games", "title": "Total Annihilation docs in personalgrok", "root": "personalgrok", "base": "games/total-annihilation", "repo": "https://github.com/martyschoff/personalgrok/tree/main/games/total-annihilation", "include": ["README.md", "STATUS.md", "docs/*.md"], "exclude": []},
+    {"id": "crafter-0ad", "group": "games", "title": "Crafter and 0 A.D. experiments (resume notes)", "root": "workspace", "base": "games-crafter/games", "repo": null, "include": ["RESUME.md", "0ad/RESUME.md", "README.md"], "exclude": []},
+    {"id": "gbrain", "group": "dev", "title": "gbrain (Grok Bot loader and box export)", "root": "workspace", "base": "gbrain-upstream-merge/grok-base", "repo": "https://github.com/martyschoff/gbrain", "include": ["docs/grok/bot-loader/README.md", "docs/grok/bot-loader/multi-account-export.md"], "exclude": []},
+    {"id": "gbrain-design", "group": "dev", "title": "gbrain export v2 design notes", "root": "workspace", "base": "designer-gbrain-v2", "repo": "https://github.com/martyschoff/gbrain", "include": ["FACTS.md", "LOCAL-DESIGN-v1.md"], "exclude": []},
+    {"id": "gbrain-schema", "group": "dev", "title": "gbrain schema proposal", "root": "workspace", "base": "gbrain-schema-proposal", "repo": "https://github.com/martyschoff/gbrain", "include": ["README.md"], "exclude": []},
+    {"id": "seerscore", "group": "dev", "title": "SeerScore", "root": "workspace", "base": "seer/v2", "repo": "https://github.com/martyschoff/seerscore", "include": ["README.md", "OPERATIONS.md", "STATE.md", "DELPHICURSOR_DESIGN_V3.md", "COMPETITIVE_LANDSCAPE.md"], "exclude": []},
+    {"id": "bd-delphi", "group": "dev", "title": "bd-delphi", "root": "workspace", "base": "bd-delphi", "repo": "https://github.com/martyschoff/bd-delphi", "include": ["README.md", "docs/design-v4.md", "docs/ingest-rules.md", "docs/rejected-facts.md", "docs/m6-chunk-fill-root-cause.md"], "exclude": []},
+    {"id": "testperformance", "group": "dev", "title": "testperformance", "root": "workspace", "base": "testperformance", "repo": "https://github.com/martyschoff/testperformance", "include": ["README.md", "**/README.md", "nimble-3080a/*.md", "qwen3.8-27b-upthread64/RESUME-PLAN.md", "qwen3.8-27b-upthread64/all-variants/table.md"], "exclude": []},
+    {"id": "agent-relay", "group": "dev", "title": "agent-relay", "root": "personalgrok", "base": "agent-relay", "repo": "https://github.com/martyschoff/personalgrok/tree/main/agent-relay", "include": ["README.md", "design/agent-relay-design-v12.md", "docs/v15-operator.md", "docs/cutover-win.md"], "exclude": [], "max_dropped_lines": 20},
+    {"id": "familysystemsapp", "group": "dev", "title": "familysystemsapp", "root": "personalgrok", "base": "familysystemsapp", "repo": "https://github.com/martyschoff/personalgrok/tree/main/familysystemsapp", "include": ["README.md", "design/familysystemsapp-design-v6.md"], "exclude": []},
+    {"id": "llm-wiki", "group": "dev", "title": "Shared LLM wiki", "root": "workspace", "base": "wiki", "repo": null, "include": ["AGENTS.md"], "exclude": []},
+    {"id": "home-ops", "group": "dev", "title": "home-ops", "root": "personalgrok", "base": "home-ops", "repo": "https://github.com/martyschoff/personalgrok/tree/main/home-ops", "include": ["README.md", "INSTALL.md"], "exclude": []},
+    {"id": "home-ops-design", "group": "dev", "title": "home-ops design", "root": "workspace", "base": "home-ops", "repo": "https://github.com/martyschoff/personalgrok/tree/main/home-ops", "include": ["INDEX.md", "design/DESIGN-v5.md"], "exclude": []},
+    {"id": "personal-bot-monitor", "group": "dev", "title": "personal bot monitor", "root": "personalgrok", "base": "personal-bot-monitor", "repo": "https://github.com/martyschoff/personalgrok/tree/main/personal-bot-monitor", "include": ["README.md"], "exclude": []},
+    {"id": "triplog", "group": "travel", "title": "TripLog (triplog-rv)", "root": "personalgrok", "base": "triplog-rv", "repo": "https://github.com/martyschoff/personalgrok/tree/main/triplog-rv", "include": ["BUILD-NOTES.md", "RUNBOOK.md", "design/triplog-rv-design-v3.md", "db-phase1/DESIGN-v1.md"], "exclude": [], "max_dropped_lines": 16},
+    {"id": "roadtrip-agents", "group": "travel", "title": "roadtrip-agents", "root": "personalgrok", "base": "roadtrip-agents", "repo": "https://github.com/martyschoff/personalgrok/tree/main/roadtrip-agents", "include": ["design/roadtrip-agents-design-v3.md"], "exclude": []}
+  ],
+  "fleet": {
+    "root": "workspace",
+    "models_file": "fleet/fleet-models.md",
+    "plan_basis": "Checked-in config. The always-on list and the on-demand rule were stated by the owner on 10 Dec 2026; they are not read from a box file. The machine and model lists come from the fleet models file on the box.",
+    "always_on": ["nimo129", "upthread64", "tower3", "grow5080", "mlsfs*"],
+    "aliases": {
+      "upthread64": ["up64"],
+      "tower3": ["t3"]
+    }
+  }
+}

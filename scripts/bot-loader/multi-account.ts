@@ -15,7 +15,7 @@ import { sha256 } from './render.ts';
 const BOT_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 // Account-level folders written by the export (not bots); skipped without a warning.
 const ACCOUNT_LEVEL_DIRS = new Set([
-  'bots', 'machines', 'models', 'routines', 'repos', 'projects', 'email', 'model-usage', 'summary-cache',
+  'bots', 'machines', 'models', 'routines', 'repos', 'projects', 'public', 'email', 'model-usage', 'summary-cache',
 ]);
 const REQUIRED = ['profile.json', 'memory.md', 'routines.md'];
 const NY_STAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})([+-]\d{2}:\d{2})$/;
