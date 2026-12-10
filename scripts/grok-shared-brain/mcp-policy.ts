@@ -12,7 +12,7 @@ export type PolicyDecision =
   | { ok: true }
   | { ok: false; status: 403; error: 'forbidden'; code: 'wrong_scope' | 'admin_forbidden' | 'shared_write_forbidden' };
 
-const READ_TOOLS = new Set([
+export const READ_TOOLS = new Set([
   'recall', 'search', 'query', 'get_page', 'list_pages', 'get_backlinks', 'get_timeline',
   'entity', 'context_pack', 'delta', 'find_pages', 'get_stats', 'whois', 'get_versions',
   'find_trajectory', 'resources/read',
@@ -92,7 +92,7 @@ function decideCall(message: Record<string, unknown>, record: ClientRecord): Pol
   return decideSources(name, sources, record);
 }
 
-function isKnownWrite(name: string): boolean {
+export function isKnownWrite(name: string): boolean {
   return [
     'remember', 'put_page', 'delete_page', 'forget', 'add_link', 'remove_link', 'capture',
     'file_upload', 'import_file', 'synthesize', 'update_page', 'restore_page', 'append_page',
