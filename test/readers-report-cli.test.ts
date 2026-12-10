@@ -161,9 +161,10 @@ describe('cli', () => {
       ['@gma', 'il.com'].join(''),
       ['agentmail', '.to'].join(''),
       ['ts', '.net'].join(''),
-      'Martin',
-      'Mac-mini',
-      'Martins',
+      ['Mar', 'tin'].join(''),
+      ['Mac', '-mini'].join(''),
+      ['Mar', 'tins'].join(''),
+      ['Dan', 'ielle'].join(''),
     ];
 
     // IPv4 regex: 4 groups of 1-3 digits separated by dots

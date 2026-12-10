@@ -6,7 +6,7 @@
  * all other keys (params, error_message, token, …) are silently dropped.
  */
 
-import type { ServeRow, ServeParseResult } from './types';
+import type { ServeRow, ServeParseResult } from './types.ts';
 
 /* ------------------------------------------------------------------ */
 /*  Tool sets                                                            */

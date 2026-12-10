@@ -62,8 +62,9 @@ function checkSecrets(obj: unknown, path: string = ''): void {
     return;
   }
   if (typeof obj === 'object') {
+    const isDisplayNames = path === 'display_names';
     for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-      if (key !== 'key_file' && SECRET_RE.test(key)) {
+      if (!isDisplayNames && key !== 'key_file' && SECRET_RE.test(key)) {
         throw new ConfigError(`Secret-like key detected: ${key}`);
       }
       checkSecrets(value, path ? `${path}.${key}` : key);
@@ -289,15 +290,12 @@ export function parseConfig(
   // Env overrides for agentmail
   if (env.GBRAIN_READERS_AGENTMAIL_INBOX_ID) {
     sender.inbox_id = env.GBRAIN_READERS_AGENTMAIL_INBOX_ID;
-    if (sender.kind !== 'agentmail') sender.kind = 'agentmail';
   }
   if (env.GBRAIN_READERS_AGENTMAIL_KEY_FILE) {
     sender.key_file = env.GBRAIN_READERS_AGENTMAIL_KEY_FILE;
-    if (sender.kind !== 'agentmail') sender.kind = 'agentmail';
   }
   if (env.GBRAIN_READERS_AGENTMAIL_API_BASE) {
     sender.api_base = env.GBRAIN_READERS_AGENTMAIL_API_BASE;
-    if (sender.kind !== 'agentmail') sender.kind = 'agentmail';
   }
 
   // Validate sender

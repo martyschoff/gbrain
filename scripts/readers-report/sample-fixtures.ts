@@ -57,7 +57,7 @@ const SERVE_THIS_WEEK: [string, number][] = [
   ['kimberly', 31],
   ['Researcher', 52],
   ['plutarch', 27],
-  ['Danielle', 22],
+  ['Ledgerbot', 22],
   ['basicCoder', 19],
   ['Hermes', 16],
   ['personalgrok', 12],
@@ -68,7 +68,7 @@ const SERVE_LAST_WEEK: [string, number][] = [
   ['kimberly', 28],
   ['Researcher', 50],
   ['plutarch', 25],
-  ['Danielle', 20],
+  ['Ledgerbot', 20],
   ['basicCoder', 17],
   ['personalgrok', 14],
 ];
@@ -283,7 +283,7 @@ export function sampleServeJsonl(): string {
   lines.push(
     JSON.stringify({
       created_at: iso(THIS_WEEK[4] + 100000),
-      agent_name: 'Danielle',
+      agent_name: 'Ledgerbot',
       operation: 'remember',
       status: 'error',
     }),

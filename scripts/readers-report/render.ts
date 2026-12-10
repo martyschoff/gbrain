@@ -328,7 +328,8 @@ function pagesAndSources(data: ReportData): string {
       </tr>
       ${rows.join('\n      ')}
     </table>
-    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">${readsWithoutSource} reads named no source.</div>`;
+    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">${readsWithoutSource} reads named no source.</div>
+    <div style="padding-top:4px;font-size:11px;line-height:16px;color:#5f6b76;">Share = reads naming the source / reads naming any source; a read can name several sources, so shares can add to more than 100%.</div>`;
   } else {
     sourcesHeadingColor = '#6b7480';
     sourcesHeadingBorder = '#c9ced4';
@@ -380,7 +381,7 @@ function writersSection(data: ReportData): string {
       let readAtLeastOnce: string;
       let pctReadCell: string;
 
-      if (w.pagesWritten === null) {
+      if (w.pagesWritten === null || w.pagesWritten === 0) {
         readAtLeastOnce = '\u2014';
         pctReadCell = `<td align="center" style="padding:7px 6px;border-bottom:1px solid #eceef1;">\u2014</td>`;
       } else {
@@ -435,7 +436,7 @@ function writersSection(data: ReportData): string {
 
   let footnote = 'Write calls = successful calls of a write tool (put_page, remember, capture, update_page and similar), from serve\'s request log. One page written several times counts several times.';
   if (availability.writtenPages) {
-    footnote += ' Read at least once counts the pages a writer wrote this week (gate log, by page slug) that another client read afterwards.';
+    footnote += ' Read at least once counts the pages a writer wrote this week (gate log, by page slug) that another client read afterwards. Read at least once counts only reads that name the page; pages found only through search are not matched.';
   } else {
     footnote += ' Whether anyone later read what a writer added needs the page slug, which current logs do not record.';
   }
@@ -445,9 +446,9 @@ function writersSection(data: ReportData): string {
   if (availability.writtenPages) {
     let boxText: string;
     if (data.unreadTotal === 0) {
-      boxText = 'Every page written this week was read by another client.';
+      boxText = 'Every page written this week was opened by name by another client.';
     } else {
-      boxText = `${data.unreadTotal} pages written this week were not read by another client.`;
+      boxText = `${data.unreadTotal} pages written this week were not opened by name by another client.`;
     }
     let unreadList = '';
     if (data.unreadPages.length > 0) {
@@ -458,14 +459,16 @@ function writersSection(data: ReportData): string {
       unreadList = '<br>' + items.join('<br>');
     }
     redBox = `<div style="margin-top:14px;padding:10px 12px;border:1px dashed #d9a3a0;border-radius:4px;background:#fdf6f5;font-size:12px;line-height:17px;color:#5f6b76;">
-      <span style="display:inline-block;padding:2px 8px;background:#fdf1ef;border-left:4px solid #b23a2e;color:#b23a2e;font-weight:700;">nobody reads this</span>
+      <span style="display:inline-block;padding:2px 8px;background:#fdf1ef;border-left:4px solid #b23a2e;color:#b23a2e;font-weight:700;">not opened by name</span>
       <span style="padding-left:6px;">${boxText}${unreadList}</span>
-    </div>`;
+    </div>
+    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">Counts only reads that name the page; pages found only through search are not matched.</div>`;
   } else {
     redBox = `<div style="margin-top:14px;padding:10px 12px;border:1px dashed #d9a3a0;border-radius:4px;background:#fdf6f5;font-size:12px;line-height:17px;color:#5f6b76;">
-      <span style="display:inline-block;padding:2px 8px;background:#fdf1ef;border-left:4px solid #b23a2e;color:#b23a2e;font-weight:700;">nobody reads this</span>
-      <span style="padding-left:6px;">Highlight shown once open question 3 is on. It will mark writers whose added pages were never read. It can't be computed from current logs.</span>
-    </div>`;
+      <span style="display:inline-block;padding:2px 8px;background:#fdf1ef;border-left:4px solid #b23a2e;color:#b23a2e;font-weight:700;">not opened by name</span>
+      <span style="padding-left:6px;">Highlight shown once open question 3 is on. It will mark pages that were written but not opened by name by another client. It can't be computed from current logs.</span>
+    </div>
+    <div style="padding-top:6px;font-size:11px;line-height:16px;color:#5f6b76;">Counts only reads that name the page; pages found only through search are not matched.</div>`;
   }
 
   return `<div style="font-size:15px;line-height:20px;font-weight:700;color:#1f2933;border-bottom:2px solid #1f3a5f;padding-bottom:6px;">Writers <span style="font-weight:400;color:#5f6b76;font-size:13px;">&middot; write calls logged by serve, by writer</span></div>
@@ -716,6 +719,7 @@ export function renderText(data: ReportData, options: RenderOptions): string {
     for (const s of data.bySource) {
       lines.push(`  ${s.source}: ${s.reads} reads (${Math.round(s.share * 100)}%)`);
     }
+    lines.push('  Share = reads naming the source / reads naming any source; a read can name several sources, so shares can add to more than 100%.');
   } else {
     lines.push('  Not available');
   }
@@ -727,7 +731,7 @@ export function renderText(data: ReportData, options: RenderOptions): string {
   if (availability.writes && data.writers.length > 0) {
     for (const w of data.writers) {
       const tag = w.isNew ? ' (new)' : '';
-      const readInfo = availability.writtenPages && w.pagesWritten !== null ? `, ${w.pagesRead ?? 0} of ${w.pagesWritten} read` : '';
+      const readInfo = availability.writtenPages && w.pagesWritten !== null && w.pagesWritten !== 0 ? `, ${w.pagesRead ?? 0} of ${w.pagesWritten} read` : '';
       lines.push(`  ${w.display}${tag}: ${w.writeCalls} write calls${readInfo}`);
     }
     lines.push(`  All writers: ${data.writerTotals.writeCalls} write calls`);
@@ -738,16 +742,17 @@ export function renderText(data: ReportData, options: RenderOptions): string {
 
   // Unread pages
   if (availability.writtenPages) {
-    lines.push('Unread pages');
+    lines.push('Not opened by name');
     lines.push('-'.repeat(60));
     if (data.unreadTotal === 0) {
-      lines.push('  Every page written this week was read by another client.');
+      lines.push('  Every page written this week was opened by name by another client.');
     } else {
-      lines.push(`  ${data.unreadTotal} pages written this week were not read by another client.`);
+      lines.push(`  ${data.unreadTotal} pages written this week were not opened by name by another client.`);
       for (const p of data.unreadPages) {
         lines.push(`    ${p.slug} \u00b7 ${p.writer}`);
       }
     }
+    lines.push('  Counts only reads that name the page; pages found only through search are not matched.');
     lines.push('');
   }
 

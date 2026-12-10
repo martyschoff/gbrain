@@ -141,6 +141,7 @@ function buildDays(
     const dom = d.getUTCDate();
 
     const dayStartMs = etMidnightMs(y, m1, dom);
+    if (dayStartMs >= windowEndMs) continue;
     const nextDayStartMs = etMidnightMs(y, m1, dom + 1);
     const clippedEnd = Math.min(nextDayStartMs, windowEndMs);
     const partial = clippedEnd < nextDayStartMs;

@@ -82,6 +82,14 @@ async function main(): Promise<void> {
         out_dir: args.outDir ?? config.sender.out_dir ?? './out',
       },
     };
+  } else if (args.outDir) {
+    config = {
+      ...config,
+      sender: {
+        ...config.sender,
+        out_dir: args.outDir,
+      },
+    };
   }
 
   try {

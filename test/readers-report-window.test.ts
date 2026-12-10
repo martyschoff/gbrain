@@ -206,8 +206,8 @@ describe('computeWindows – Saturday 00:30 ET starts that same Saturday', () =>
     expect(w.current.startMs).toBe(Date.UTC(2026, 11, 5, 5, 0, 0));
   });
 
-  it('current window has 7 days starting on Saturday', () => {
-    expect(w.current.days).toHaveLength(7);
+  it('current window lists only the started Saturday (no future days)', () => {
+    expect(w.current.days).toHaveLength(1);
     expect(w.current.days[0].dow).toBe('Sat');
     expect(w.current.days[0].key).toBe('2026-12-05');
   });

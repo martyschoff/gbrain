@@ -82,7 +82,7 @@ describe('runReport', () => {
     // The html should contain at least one fixture slug from the data
     expect(msg.html.length).toBeGreaterThan(0);
     // Unread box should list unread slugs (5+1 = 6 unread pages)
-    expect(msg.text).toContain('5 pages written this week were not read by another client');
+    expect(msg.text).toContain('5 pages written this week were not opened by name by another client');
     expect(msg.html).toContain('drafts/ui-mockups');
   });
 
@@ -129,7 +129,7 @@ describe('runReport', () => {
 
     // Should still produce a report (with zero reads from gate)
     expect(captured.length).toBe(1);
-    expect(stderrLines.some((l) => l.includes('skipped missing or oversized file'))).toBe(true);
+    expect(stderrLines.some((l) => l.includes('skipped a gate log file that is missing, unreadable or oversized'))).toBe(true);
   });
 
   test('serve command failure => report still produced with Not available for writers', async () => {

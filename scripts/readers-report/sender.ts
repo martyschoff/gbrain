@@ -46,13 +46,34 @@ function encodeHeaderValue(value: string): string {
   if (/[\r\n]/.test(value)) {
     throw new Error('Header value contains CR or LF');
   }
-  // Check for non-ASCII
   // eslint-disable-next-line no-control-regex
   if (/[^\x00-\x7F]/.test(value)) {
     const encoded = Buffer.from(value, 'utf-8').toString('base64');
     return `=?UTF-8?B?${encoded}?=`;
   }
   return value;
+}
+
+function encodeDisplayName(name: string): string {
+  if (/[\r\n]/.test(name)) {
+    throw new Error('Header value contains CR or LF');
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[^\x00-\x7F]/.test(name)) {
+    const encoded = Buffer.from(name, 'utf-8').toString('base64');
+    return `=?UTF-8?B?${encoded}?=`;
+  }
+  return `"${name}"`;
+}
+
+function assertAsciiAddress(addr: string): void {
+  if (/[\r\n]/.test(addr)) {
+    throw new Error('Header value contains CR or LF');
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[^\x00-\x7F]/.test(addr)) {
+    throw new Error('Non-ASCII address is not allowed');
+  }
 }
 
 function formatRFC2822Date(date: Date): string {
@@ -95,16 +116,20 @@ export function buildMime(message: Message, boundarySeed?: string): string {
   const { from, fromName, to, cc, subject, html, text, date } = message;
 
   // Validate headers for injection
+  assertAsciiAddress(from);
+  for (const addr of to) assertAsciiAddress(addr);
+  if (cc) { for (const addr of cc) assertAsciiAddress(addr); }
+
   const safeFrom = encodeHeaderValue(from);
   const safeTo = encodeHeaderValue(to.join(', '));
   const safeSubject = encodeHeaderValue(subject);
 
   let safeFromHeader: string;
   if (fromName) {
-    if (/[\r\n"]/ .test(fromName)) {
+    if (/[\r\n"]/.test(fromName)) {
       throw new Error('Header value contains CR, LF, or double-quote');
     }
-    safeFromHeader = `"${encodeHeaderValue(fromName)}" <${safeFrom}>`;
+    safeFromHeader = `${encodeDisplayName(fromName)} <${safeFrom}>`;
   } else {
     safeFromHeader = safeFrom;
   }
@@ -146,8 +171,6 @@ export function buildMime(message: Message, boundarySeed?: string): string {
     ``,
     base64Wrap(html),
   ].join('\r\n');
-
-  const closing = `--${boundary}--`;
 
   const body = [
     `--${boundary}`,
@@ -212,7 +235,6 @@ class FileSender implements Sender {
 class CommandSender implements Sender {
   private command: string[];
   private spawnFn: typeof spawn;
-  private now: () => Date;
 
   constructor(
     config: { command?: string[] },
@@ -223,7 +245,6 @@ class CommandSender implements Sender {
     }
     this.command = config.command;
     this.spawnFn = deps?.spawn || spawn;
-    this.now = deps?.now || (() => new Date());
   }
 
   async send(message: Message): Promise<SendResult> {
@@ -243,6 +264,8 @@ class CommandSender implements Sender {
         timedOut = true;
         child.kill('SIGKILL');
       }, 60000);
+
+      child.stdout?.resume();
 
       child.stderr?.on('data', (data: Buffer) => {
         stderr += data.toString();

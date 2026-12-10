@@ -159,7 +159,7 @@ describe('renderHtml', () => {
     const html = renderHtml(data, defaultOptions);
     expect(html).toContain('of 10 pages written');
     expect(html).toContain('alpha/beta');
-    expect(html).toContain('nobody reads this');
+    expect(html).toContain('not opened by name');
   });
 
   it('shows (new) and (silent) markers', () => {

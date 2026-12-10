@@ -390,7 +390,7 @@ describe('AgentMailSender', () => {
     const result = await sender.send(message);
     expect(result.kind).toBe('file-fallback');
     expect(result.files.length).toBe(3);
-    expect(stderrLines[0]).toContain('KeyError');
+    expect(stderrLines[0]).toContain('key unavailable (key file mode must be 0600)');
     expect(stderrLines[0]).not.toContain(FAKE_KEY);
   });
 

@@ -43,7 +43,7 @@ Output: JSON Lines on stdout with exactly these five fields:
 | Field | Description |
 |-------|-------------|
 | `created_at` | ISO-8601 timestamp |
-| `agent_name` | Gate client id |
+| `agent_name` | Gate client id (serve's `agent_name` is expected to match the gate client id; verify on install) |
 | `token_name` | Token label |
 | `operation` | Tool name called |
 | `status` | Outcome string |
@@ -58,6 +58,10 @@ Output: JSON Lines on stdout with exactly these five fields:
 
 The reporting window runs from **Saturday 00:00 ET** to **Friday 04:00 ET** (America/New_York). `computeWindows(runMs)` in `window.ts` derives the current and previous windows from the run timestamp.
 
+Activity from Friday 04:00 ET to Saturday 00:00 ET (about 20 hours a week) falls into neither the current nor the previous window, so it is never reported. This is by design.
+
+A manual `--now` earlier in the week than Friday only lists the days that have started; no day with negative length is shown.
+
 ---
 
 ## Panels and their limits
@@ -68,12 +72,12 @@ The reporting window runs from **Saturday 00:00 ET** to **Friday 04:00 ET** (Ame
 | **Reads by day** | Gate dated `op=read` lines (status 2xx) | Only dated lines are counted; undated lines are excluded. |
 | **Reads per client per day** | Gate dated `op=read` lines (status 2xx) | Client ids are the gate's configured ids, not human names. |
 | **Most-read pages** | `slug` values on gate `op=read` lines | Only pages named by slug appear; search-type reads have no slug and are not attributed to a specific page. Note shown next to this panel: "Searches don't name a page, so search reads are not counted here." |
-| **Reads by source** | `source` values on gate `op=read` lines | Sources are kept only when the gate config already grants them. |
+| **Reads by source** | `source` values on gate `op=read` lines | Sources are kept only when the gate config already grants them. Share = reads naming the source / reads naming any source; one read can name several sources, so shares can add to more than 100%. |
 | **Writers** | Serve rows (write tools, success statuses) | Sourced from the serve export, not the gate log. |
 | **Write calls** | Serve rows (write tools, success statuses) | Sourced from the serve export. |
 | **Written & read** | Gate write lines with slugs matched with later gate read lines by **another** client in the window | The gate and serve names for a writer must match exactly for the per-writer read-through to show. |
-| **Writers at 0% read** | Gate write lines with slugs that have no later read by another client | Same exact-name matching requirement. |
-| **"Nobody reads this" list** | Gate write lines with slugs that have no later read by another client | Same exact-name matching requirement. |
+| **Writers at 0% read** | Gate write lines with slugs that have no later read by another client | Same exact-name matching requirement. Counts only reads that name the page by slug; search, query and recall reads carry no slug, so a page found only through search is not matched and can appear here. The report shows the caveat next to the panel. |
+| **"Not opened by name" list** | Gate write lines with slugs that have no later read by another client | Same exact-name matching requirement. Counts only reads that name the page by slug; search, query and recall reads carry no slug, so a page found only through search is not matched and can appear here. The report shows the caveat next to the panel. |
 
 Weekly comparison uses the previous window computed from the same logs (no state file).
 
@@ -115,9 +119,11 @@ Environment variables can override config values at load time (handled by `loadC
 | `GBRAIN_READERS_CC` | CC recipient list (comma-separated) |
 | `GBRAIN_READERS_FROM_NAME` | Display name shown as the sender |
 | `GBRAIN_READERS_SIGN_OFF` | Text appended to the report body |
-| `GBRAIN_READERS_AGENTMAIL_INBOX_ID` | AgentMail inbox id |
-| `GBRAIN_READERS_AGENTMAIL_KEY_FILE` | Path to the AgentMail API key file |
-| `GBRAIN_READERS_AGENTMAIL_API_BASE` | The AgentMail API base URL (https, configured by `sender.api_base`) |
+| `GBRAIN_READERS_AGENTMAIL_INBOX_ID` | AgentMail inbox id (fills in a value only; never changes the sender kind) |
+| `GBRAIN_READERS_AGENTMAIL_KEY_FILE` | Path to the AgentMail API key file (fills in a value only; never changes the sender kind) |
+| `GBRAIN_READERS_AGENTMAIL_API_BASE` | The AgentMail API base URL (fills in a value only; never changes the sender kind) |
+
+`GBRAIN_READERS_AGENTMAIL_INBOX_ID`, `GBRAIN_READERS_AGENTMAIL_KEY_FILE` and `GBRAIN_READERS_AGENTMAIL_API_BASE` only fill in values and never change the sender kind; the kind comes from the config file or `GBRAIN_READERS_SENDER`. If the AgentMail sender is chosen and no usable key is found (env or key file), the report falls back to the `.html`/`.txt`/`.eml` files and one stderr line says the key is unavailable and why (rule only, no path).
 
 ---
 
@@ -173,6 +179,7 @@ Config path referenced in the template: `~/.gbrain/readers-report/config.json`.
 - [ ] Ensure the sender credentials are provisioned (if using `command` kind).
 - [ ] Run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gbrain.readers-weekly.plist` to register the job.
 - [ ] Verify with `launchctl print gui/$(id -u)/com.gbrain.readers-weekly`.
+- [ ] The gate's stderr log file now holds page slugs (for example a page path) for each call. launchd creates that file; the gate does not. The operator should check that it is mode 0600 and review its retention/rotation.
 
 ---
 
@@ -187,7 +194,7 @@ bun scripts/readers-report/cli.ts --config PATH [--now ISO_UTC] [--dry-run] [--o
 | `--config PATH` | Path to the JSON config file (required) |
 | `--now ISO_UTC` | Override the current time (useful for testing) |
 | `--dry-run` | Force the `file` sender regardless of config |
-| `--out-dir DIR` | Override the output directory |
+| `--out-dir DIR` | Sets the output directory of the file sender, and the fallback directory of the AgentMail sender, with or without `--dry-run` |
 
 Exit codes:
 

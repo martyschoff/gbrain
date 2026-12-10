@@ -85,9 +85,9 @@ export class AgentMailSender implements Sender {
     try {
       apiKey = loadAgentMailKey(this.options.keyFile, this.deps.keyDeps ?? { env: process.env });
     } catch (err: unknown) {
-      const errName = err instanceof Error ? err.constructor.name : 'UnknownError';
+      const reason = err instanceof KeyError ? err.message : 'unknown';
       const stderrFn = this.deps.stderr ?? ((line: string) => process.stderr.write(line + '\n'));
-      stderrFn(`readers-report: agentmail key unavailable: ${errName}`);
+      stderrFn(`readers-report: agentmail send failed: key unavailable (${reason}); wrote fallback files`);
       return this.fallbackSender.send(message);
     }
 

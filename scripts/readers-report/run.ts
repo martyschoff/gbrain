@@ -50,7 +50,7 @@ export async function runReport(
   for (const filePath of config.gate_logs) {
     const content = readFile(filePath);
     if (content === null) {
-      stderr('skipped missing or oversized file: ' + path.basename(filePath));
+      stderr('skipped a gate log file that is missing, unreadable or oversized');
       continue;
     }
     gateTexts.push(content);
@@ -66,7 +66,7 @@ export async function runReport(
     if (content !== null) {
       serveText = content;
     } else {
-      stderr('skipped missing or oversized file: ' + path.basename(config.serve_rows.file));
+      stderr('skipped the serve rows file that is missing, unreadable or oversized');
     }
   } else if (config.serve_rows.command) {
     try {
