@@ -38,6 +38,7 @@ import { isMissingSchemaObject } from '../core/utils.ts';
 import { claimWorktree, getWorktreeBinding, readPersistenceBrain } from '../core/persistence/ownership.ts';
 import { runManagedSourceLifecycle } from '../core/persistence/source-lifecycle.ts';
 import { activateSharedSkillPersistence } from '../core/persistence/skill-activation.ts';
+import { assertSourceNameFree, refuseSourceNameRace } from '../core/source-name.ts';
 import { disposePersistenceConsumer } from '../core/persistence/service.ts';
 import { hostIdFor } from '../core/persistence/identity.ts';
 import { managedFilesystemDatastorePath, refreshManagedFilesystemRoots } from '../core/persistence/filesystem-guard.ts';
@@ -503,6 +504,7 @@ export async function provisionSkillSource(
   const sourceName = opts.name ?? (opts.ownerOnly ? (sourceId === PERSONAL_SKILLS_SOURCE_DEFAULT ? 'Personal skills' : `Personal skills (${sourceId})`) : sourceId);
 
   if (!existing) {
+    if (!brain.enabled) await assertSourceNameFree(engine, sourceId, sourceName);
     root = ensureSafeRootDir(plannedRoot);
     if (brain.enabled) {
       await runManagedSourceLifecycle(engine, {
@@ -519,7 +521,7 @@ export async function provisionSkillSource(
       const [inserted] = await engine.executeRaw<{ incarnation: string }>(
         'INSERT INTO sources(id, name, local_path, config) VALUES($1, $2, $3, $4::text::jsonb) RETURNING incarnation',
         [sourceId, sourceName, root, JSON.stringify(configObj)],
-      );
+      ).catch((error: unknown) => refuseSourceNameRace(engine, error, sourceId, sourceName));
       incarnation = inserted!.incarnation;
     }
     createdSource = true;
