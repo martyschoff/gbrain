@@ -68,7 +68,7 @@ def make_cfg(tmp):
         "visibility": "world",
         "allow_groups": ["kidbooks", "games", "dev", "travel", "fleet"],
         "deny_groups": [
-            "finance-data", "danielle-feeds", "home-cameras",
+            "finance-data", "finance-feeds", "home-cameras",
             "data-broker-opt-out", "family", "health",
         ],
         "roots": {"work": tmp, "gone": os.path.join(tmp, "missing-dir")},
@@ -450,9 +450,10 @@ class LogTests(unittest.TestCase):
         patterns = [
             r"public group=\w+ written=\d+",
             r"public dropped \S+ rule=\S+",
-            r"public source=\S+ files=\d+ written=\d+ dropped=\d+ lines_dropped=\d+",
+            r"public source=\S+ files=\d+ written=\d+ dropped=\d+ lines_dropped=\d+ redacted=\d+",
             r"public no_files source=\S+",
-            r"public total written=\d+ dropped=\d+ truncated=\d+ lines_dropped=\d+ bytes=\d+",
+            r"public missing_root sources=\d+",
+            r"public total written=\d+ dropped=\d+ truncated=\d+ lines_dropped=\d+ bytes=\d+ redacted=\d+",
         ]
         combined = re.compile("|".join("(?:" + p + ")" for p in patterns))
         for line in self.lines:
@@ -542,7 +543,7 @@ class ShippedConfigTests(unittest.TestCase):
 
     def test_no_include_glob_contains_denied_word(self):
         denied_words = [
-            "finance", "danielle", "camera", "broker",
+            "finance", "feeds", "camera", "broker",
             "medical", "health", "family-photos", "email", "inbox",
         ]
         for src in self.cfg["sources"]:
@@ -570,7 +571,7 @@ class ShippedConfigTests(unittest.TestCase):
 
     def test_deny_groups_equals_six_names(self):
         expected = {
-            "finance-data", "danielle-feeds", "home-cameras",
+            "finance-data", "finance-feeds", "home-cameras",
             "data-broker-opt-out", "family", "health",
         }
         self.assertEqual(set(self.cfg["deny_groups"]), expected)

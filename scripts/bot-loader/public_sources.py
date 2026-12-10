@@ -31,6 +31,7 @@ class Processed:
     rule: str | None
     lines_dropped: int
     truncated: bool
+    redacted: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +148,23 @@ def load_config(path: str | None = None) -> dict[str, Any]:
     if cfg.get("visibility") != "world":
         raise ValueError("visibility must be 'world'")
 
+    # Type-check deny lists before merge_baseline
+    for key in ("deny_paths", "deny_page_content", "deny_line_content"):
+        val = cfg.get(key, [])
+        if not isinstance(val, list):
+            raise ValueError(f"{key} must be a list")
+
+    if "deny_groups" in cfg:
+        if not isinstance(cfg["deny_groups"], list):
+            raise ValueError("deny_groups must be a list")
+
+    if "deny_roles" in cfg:
+        if not isinstance(cfg["deny_roles"], list) or not all(isinstance(r, str) for r in cfg["deny_roles"]):
+            raise ValueError("deny_roles must be a list of strings")
+
+    import public_infra
+    public_infra.merge_baseline(cfg)
+
     allow_groups: list[str] = cfg.get("allow_groups", [])
     deny_groups: list[str] = cfg.get("deny_groups", [])
 
@@ -165,8 +183,12 @@ def load_config(path: str | None = None) -> dict[str, Any]:
         if group in deny_groups:
             raise ValueError(f"source {sid!r} group {group!r} is in deny_groups")
         include: list[str] = src.get("include", [])
-        if not include:
-            raise ValueError(f"source {sid!r} has empty include list")
+        if not isinstance(include, list) or not all(isinstance(p, str) and p for p in include):
+            raise ValueError(f"source {sid!r} include must be a list of strings")
+        if "max_dropped_lines" in src:
+            md = src["max_dropped_lines"]
+            if not isinstance(md, int) or md < 1 or md > 60:
+                raise ValueError(f"source {sid!r} max_dropped_lines must be an int between 1 and 60")
         for pat in include:
             if pat.startswith("/"):
                 raise ValueError(f"source {sid!r} include pattern {pat!r} has leading /")
@@ -197,12 +219,47 @@ def load_config(path: str | None = None) -> dict[str, Any]:
     if not isinstance(deny_paths, list) or not all(isinstance(p, str) for p in deny_paths):
         raise ValueError("deny_paths must be a list of strings")
 
-    if "fleet" in cfg and not isinstance(cfg["fleet"], dict):
-        raise ValueError("fleet must be a dict")
+    # Validate roots values: string or null (null/empty -> env-only)
+    raw_roots = cfg.get("roots", {})
+    for alias, path in raw_roots.items():
+        if path is None or path == "":
+            continue  # null/empty means env-only; no abspath needed
+        if not isinstance(path, str):
+            raise ValueError(f"roots.{alias} must be a string or null")
 
-    roots: dict[str, str] = {}
-    for alias, path in cfg.get("roots", {}).items():
-        roots[alias] = os.path.abspath(path)
+    # Validate fleet
+    if "fleet" in cfg:
+        if not isinstance(cfg["fleet"], dict):
+            raise ValueError("fleet must be a dict")
+        for key in ("models_file", "plan_basis", "root", "always_on"):
+            if key not in cfg["fleet"]:
+                raise ValueError(f"fleet.{key} is missing")
+        mf = cfg["fleet"]["models_file"]
+        if not isinstance(mf, str) or not mf:
+            raise ValueError("fleet.models_file must be a non-empty string")
+        pb = cfg["fleet"]["plan_basis"]
+        if not isinstance(pb, str) or not pb:
+            raise ValueError("fleet.plan_basis must be a non-empty string")
+        fr = cfg["fleet"]["root"]
+        if not isinstance(fr, str) or fr not in raw_roots:
+            raise ValueError("fleet.root must be a string that is a key of roots")
+        ao = cfg["fleet"]["always_on"]
+        if not isinstance(ao, list) or not all(isinstance(s, str) and s for s in ao):
+            raise ValueError("fleet.always_on must be a list of non-empty strings")
+        if "aliases" in cfg["fleet"]:
+            al = cfg["fleet"]["aliases"]
+            if not isinstance(al, dict):
+                raise ValueError("fleet.aliases must be a dict")
+            for k, v in al.items():
+                if not isinstance(k, str) or not isinstance(v, list) or not all(isinstance(s, str) and s for s in v):
+                    raise ValueError(f"fleet.aliases.{k} must map str to list of non-empty strings")
+
+    # Resolve roots (string -> abspath; null/empty -> skip, env-only)
+    resolved_roots: dict[str, str] = {}
+    for alias, path in raw_roots.items():
+        if path is None or path == "":
+            continue  # leave out; resolve_roots handles env-only
+        resolved_roots[alias] = os.path.abspath(path)
 
     for src in sources:
         sid: str = src["id"]
@@ -214,7 +271,7 @@ def load_config(path: str | None = None) -> dict[str, Any]:
             raise ValueError(f"source {sid!r} base must be relative")
         if ".." in base:
             raise ValueError(f"source {sid!r} base must not contain ..")
-        if src["root"] not in roots:
+        if src["root"] not in raw_roots:
             raise ValueError(f"source {sid!r} root alias {src['root']!r} not in roots")
         if "exclude" in src and not isinstance(src["exclude"], list):
             raise ValueError(f"source {sid!r} exclude must be a list")
@@ -235,8 +292,11 @@ def resolve_roots(cfg: dict[str, Any], env: dict[str, str] | None = None) -> dic
         env_key = f"GBRAIN_PUBLIC_ROOT_{_env_alias(alias)}"
         if env_key in env:
             roots[alias] = os.path.abspath(env[env_key])
+        elif path is None or path == "":
+            # null/empty configured value with no env var -> leave alias out
+            pass
         else:
-            roots[alias] = os.path.abspath(path)
+            roots[alias] = os.path.abspath(os.path.expanduser(path))
     return roots
 
 
@@ -244,12 +304,28 @@ def resolve_roots(cfg: dict[str, Any], env: dict[str, str] | None = None) -> dic
 # File listing
 # ---------------------------------------------------------------------------
 
+def _deny_path_match(rel: str, base: str, patterns: list[str]) -> bool:
+    """Return True if any deny pattern matches the relative path."""
+    full = base + "/" + rel
+    last_segment = rel.split("/")[-1]
+    for p in patterns:
+        if fnmatch.fnmatchcase(rel.lower(), p.lower()):
+            return True
+        if fnmatch.fnmatchcase(full.lower(), p.lower()):
+            return True
+        if fnmatch.fnmatchcase(last_segment.lower(), p.lower()):
+            return True
+    return False
+
+
 def list_source_files(
     cfg: dict[str, Any],
     source: dict[str, Any],
     roots: dict[str, str],
 ) -> tuple[list[tuple[str, str]], dict[str, int]]:
     """Return (sorted [(rel_path, abs_path)], report_counts) for a source."""
+    import public_infra
+
     root_alias: str = source.get("root", "")
     report: dict[str, int] = {"missing_root": 0, "denied_path": 0, "not_text": 0}
 
@@ -272,6 +348,7 @@ def list_source_files(
     include_patterns: list[str] = source.get("include", [])
 
     files: list[tuple[str, str]] = []
+    seen_real: set[str] = set()
     for inc_pat in include_patterns:
         full_pattern = os.path.join(base, inc_pat)
         for hit in glob.glob(full_pattern, recursive=True):
@@ -289,11 +366,17 @@ def list_source_files(
                 report["not_text"] += 1
                 continue
             rel = _rel_path(hit, base)
-            if _fnmatch_ci(rel, deny_paths):
+            if _deny_path_match(rel, source["base"], deny_paths):
                 report["denied_path"] += 1
                 continue
             if exclude and _fnmatch_ci(rel, exclude):
                 continue
+            if public_infra.path_role_denied(hit, base, cfg.get("deny_roles", [])):
+                report["denied_path"] += 1
+                continue
+            if real_hit in seen_real:
+                continue
+            seen_real.add(real_hit)
             if os.path.getsize(hit) == 0:
                 continue
             files.append((rel, hit))
@@ -306,28 +389,33 @@ def list_source_files(
 # Text processing
 # ---------------------------------------------------------------------------
 
-def process_text(cfg: dict[str, Any], raw_text: str) -> Processed:
+def process_text(cfg: dict[str, Any], raw_text: str, max_dropped: int | None = None) -> Processed:
     """Apply deny rules, privacy filtering, and truncation to *raw_text*."""
     import entity_pages
     import line_drop
+    import public_infra
 
     # 1. NUL byte check
     if "\x00" in raw_text:
-        return Processed(text=None, rule="binary", lines_dropped=0, truncated=False)
+        return Processed(text=None, rule="binary", lines_dropped=0, truncated=False, redacted=0)
 
-    # 2. deny_page_content
+    # 2. deny_page_content on RAW text
     for rule_def in cfg.get("deny_page_content", []):
         if re.search(rule_def["regex"], raw_text):
-            return Processed(text=None, rule=f"deny.page.{rule_def['label']}", lines_dropped=0, truncated=False)
+            return Processed(text=None, rule=f"deny.page.{rule_def['label']}", lines_dropped=0, truncated=False, redacted=0)
 
-    # 3. deny_line_content
+    # 3. Redact raw text
+    text0, counts = public_infra.redact_text(raw_text)
+    redacted: int = sum(counts.values())
+
+    # 4. deny_line_content on text0 (not raw_text)
     deny_line_rules: list[re.Pattern[str]] = [
         re.compile(r["regex"]) for r in cfg.get("deny_line_content", [])
     ]
     lines_dropped: int = 0
     if deny_line_rules:
         kept_lines: list[str] = []
-        for line in raw_text.splitlines(keepends=True):
+        for line in text0.splitlines(keepends=True):
             stripped = line.rstrip("\n").rstrip("\r")
             if any(rx.search(stripped) for rx in deny_line_rules):
                 lines_dropped += 1
@@ -335,29 +423,34 @@ def process_text(cfg: dict[str, Any], raw_text: str) -> Processed:
                 kept_lines.append(line)
         text = "".join(kept_lines)
     else:
-        text = raw_text
+        text = text0
 
-    # 4. entity_pages.privacy_filter
+    # 5. entity_pages.privacy_filter
     filtered, pf_dropped = entity_pages.privacy_filter(text)
     lines_dropped += pf_dropped
 
-    # 5. max_dropped_lines check
-    max_dropped: int = cfg["limits"]["max_dropped_lines"]
-    if lines_dropped > max_dropped:
-        return Processed(text=None, rule="too_many_dropped_lines", lines_dropped=lines_dropped, truncated=False)
+    # 6. max_dropped_lines check
+    effective_max: int = max_dropped if max_dropped is not None else cfg["limits"]["max_dropped_lines"]
+    if lines_dropped > effective_max:
+        return Processed(text=None, rule="too_many_dropped_lines", lines_dropped=lines_dropped, truncated=False, redacted=redacted)
 
-    # 6. fail-closed recheck
+    # 7. fail-closed recheck
     recheck_filtered, recheck_dropped = entity_pages.privacy_filter(filtered)
     if recheck_dropped > 0 or line_drop.has_content_hit(recheck_filtered):
-        return Processed(text=None, rule="fail_closed_recheck", lines_dropped=lines_dropped, truncated=False)
+        return Processed(text=None, rule="fail_closed_recheck", lines_dropped=lines_dropped, truncated=False, redacted=redacted)
 
-    # 7. truncation
+    # 8. hard_hits final check
+    hits = public_infra.hard_hits(recheck_filtered)
+    if hits:
+        return Processed(text=None, rule="fail_closed_infra", lines_dropped=lines_dropped, truncated=False, redacted=redacted)
+
+    # 9. truncation
     max_bytes: int = cfg["limits"]["max_file_bytes"]
     truncated_text, was_truncated = _truncate_at_line_boundary(recheck_filtered, max_bytes)
     if was_truncated:
         truncated_text += "\n_[truncated for export]_\n"
 
-    return Processed(text=truncated_text, rule=None, lines_dropped=lines_dropped, truncated=was_truncated)
+    return Processed(text=truncated_text, rule=None, lines_dropped=lines_dropped, truncated=was_truncated, redacted=redacted)
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +464,7 @@ def build_public_pages(
 ) -> tuple[dict[str, bytes], dict[str, Any]]:
     """Build all public pages and return (pages_dict, report)."""
     import entity_pages
+    import public_infra
 
     if cfg is None:
         cfg = load_config()
@@ -391,6 +485,7 @@ def build_public_pages(
     skipped_denied: int = 0
     skipped_not_text: int = 0
     skipped_missing: int = 0
+    total_redacted: int = 0
 
     for source in cfg.get("sources", []):
         sid: str = source["id"]
@@ -406,12 +501,13 @@ def build_public_pages(
         src_written: int = 0
         src_dropped: int = 0
         src_lines_dropped: int = 0
+        src_redacted: int = 0
         slug_seen: dict[str, int] = {"index": 1}  # reserve index.md for the source index page
 
         if not files:
             no_files.append(sid)
             sources_report[sid] = {
-                "files": 0, "written": 0, "dropped": 0, "lines_dropped": 0,
+                "files": 0, "written": 0, "dropped": 0, "lines_dropped": 0, "redacted": 0,
             }
             continue
 
@@ -426,8 +522,9 @@ def build_public_pages(
                 src_dropped += 1
                 continue
 
-            result = process_text(cfg, raw_text)
+            result = process_text(cfg, raw_text, source.get("max_dropped_lines"))
             src_lines_dropped += result.lines_dropped
+            src_redacted += result.redacted
 
             if result.text is None:
                 page_path = f"public/{group}/{sid}/{_make_doc_slug(rel_path)}.md"
@@ -469,6 +566,14 @@ def build_public_pages(
                 src_dropped += 1
                 continue
 
+            # hard_hits on decoded text before adding
+            hits = public_infra.hard_hits(filtered_page)
+            if hits:
+                page_path = f"public/{group}/{sid}/{doc_slug}.md"
+                dropped.append({"path": page_path, "rule": "fail_closed_infra"})
+                src_dropped += 1
+                continue
+
             page_bytes = filtered_page.encode("utf-8")
 
             # Total size cap
@@ -490,8 +595,10 @@ def build_public_pages(
             "written": src_written,
             "dropped": src_dropped,
             "lines_dropped": src_lines_dropped,
+            "redacted": src_redacted,
         }
         total_lines_dropped += src_lines_dropped
+        total_redacted += src_redacted
 
     # Build index pages for sources that wrote at least one doc
     for source in cfg.get("sources", []):
@@ -537,6 +644,12 @@ def build_public_pages(
             dropped.append({"path": f"{prefix}index.md", "rule": "fail_closed_page"})
             continue
 
+        # hard_hits on decoded index text
+        hits = public_infra.hard_hits(filtered_index)
+        if hits:
+            dropped.append({"path": f"{prefix}index.md", "rule": "fail_closed_infra"})
+            continue
+
         index_bytes = filtered_index.encode("utf-8")
         max_total = cfg["limits"]["max_total_bytes"]
         if total_bytes + len(index_bytes) > max_total:
@@ -551,8 +664,18 @@ def build_public_pages(
     fleet_report: dict[str, Any] = {}
     if fleet and "fleet" in cfg:
         import public_fleet
-        fleet_pages, fleet_report = public_fleet.build_fleet_pages(cfg, roots)
-        for ppath, pbytes in fleet_pages.items():
+        raw_fleet_pages, fleet_report = public_fleet.build_fleet_pages(cfg, roots)
+        max_total = cfg["limits"]["max_total_bytes"]
+        for ppath in sorted(raw_fleet_pages.keys()):
+            pbytes = raw_fleet_pages[ppath]
+            decoded = pbytes.decode("utf-8")
+            hits = public_infra.hard_hits(decoded)
+            if hits:
+                dropped.append({"path": ppath, "rule": "fail_closed_infra"})
+                continue
+            if total_bytes + len(pbytes) > max_total:
+                dropped.append({"path": ppath, "rule": "total_cap"})
+                continue
             pages[ppath] = pbytes
             total_bytes += len(pbytes)
             written["fleet"] = written.get("fleet", 0) + 1
@@ -566,6 +689,7 @@ def build_public_pages(
         "truncated": truncated_count,
         "lines_dropped": total_lines_dropped,
         "bytes": total_bytes,
+        "redacted": total_redacted,
         "skipped": {
             "denied_path": skipped_denied,
             "not_text": skipped_not_text,
@@ -582,10 +706,12 @@ def build_public_pages(
 def _extract_title_from_page(page_content: str, fallback: str) -> str:
     """Extract the title from a rendered page's frontmatter."""
     import entity_pages
-    title_re = re.compile(r'^title:\s*"(.+?)"', re.MULTILINE)
+    title_re = re.compile(r'^title:\s*"((?:[^"\\]|\\.)*)"', re.MULTILINE)
     m = title_re.search(page_content)
     if m:
-        cleaned = entity_pages.clean_value(m.group(1), max_len=120)
+        raw_title = m.group(1)
+        unescaped = raw_title.replace("\\\"", "\"").replace("\\\\", "\\")
+        cleaned = entity_pages.clean_value(unescaped, max_len=120)
         if cleaned is not None:
             return cleaned
     return fallback
@@ -613,27 +739,35 @@ def summary_lines(report: dict[str, Any]) -> list[str]:
         lines.append(f"public dropped {path} rule={entry['rule']}")
 
     for sid, sr in report.get("sources", {}).items():
+        n = sr.get("redacted", 0)
         lines.append(
             f"public source={sid} files={sr['files']} "
             f"written={sr['written']} dropped={sr['dropped']} "
-            f"lines_dropped={sr['lines_dropped']}"
+            f"lines_dropped={sr['lines_dropped']} redacted={n}"
         )
 
     for sid in report.get("skipped", {}).get("no_files", []):
         lines.append(f"public no_files source={sid}")
 
+    missing_root = report.get("skipped", {}).get("missing_root", 0)
+    if missing_root > 0:
+        lines.append(f"public missing_root sources={missing_root}")
+
+    n = report.get("redacted", 0)
     lines.append(
         f"public total written={sum(report.get('written', {}).values())} "
         f"dropped={len(report.get('dropped', []))} "
         f"truncated={report.get('truncated', 0)} "
         f"lines_dropped={report.get('lines_dropped', 0)} "
-        f"bytes={report.get('bytes', 0)}"
+        f"bytes={report.get('bytes', 0)} redacted={n}"
     )
     return lines
 
 
 def audit_lines(cfg: dict[str, Any], roots: dict[str, str] | None = None) -> list[str]:
     """Return human-readable scope listing for --audit."""
+    import public_infra
+
     if roots is None:
         roots = resolve_roots(cfg)
     lines: list[str] = []
@@ -647,6 +781,18 @@ def audit_lines(cfg: dict[str, Any], roots: dict[str, str] | None = None) -> lis
         lines.append(f"deny_page rule={rule['label']}")
     for rule in cfg.get("deny_line_content", []):
         lines.append(f"deny_line rule={rule['label']}")
+
+    # deny_path pattern count
+    lines.append(f"deny_path pattern_count={len(cfg.get('deny_paths', []))}")
+
+    # deny_role entries
+    for r in cfg.get("deny_roles", []):
+        lines.append(f"deny_role role={r}")
+
+    # redact rule labels (never regexes)
+    for entry in public_infra.REDACT_RULES:
+        lines.append(f"redact rule={entry['label']}")
+
     return lines
 
 

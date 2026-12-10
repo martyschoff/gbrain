@@ -61,7 +61,7 @@ class TestPublicExport(unittest.TestCase):
     "version": 1,
     "visibility": "world",
     "allow_groups": ["kidbooks","games","dev","travel","fleet"],
-    "deny_groups": ["finance-data","danielle-feeds","home-cameras","data-broker-opt-out","family","health"],
+    "deny_groups": ["finance-data","finance-feeds","home-cameras","data-broker-opt-out","family","health"],
     "roots": {"work": "''' + self.src_dir + '''"},
     "limits": {
         "max_file_bytes": 4000,

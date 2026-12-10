@@ -198,7 +198,6 @@ def build_fleet_pages(cfg: Dict[str, Any], roots: Dict[str, str]) -> Tuple[Dict[
     frontmatter_lines.append("title: " + entity_pages.yaml_str("Fleet low-power plan"))
     frontmatter_lines.append("visibility: " + entity_pages.yaml_str("world"))
     frontmatter_lines.append("group: " + entity_pages.yaml_str("fleet"))
-    frontmatter_lines.append("group: fleet")
     frontmatter_lines.append("plan_basis: " + entity_pages.yaml_str(fleet_cfg["plan_basis"]))
     frontmatter_lines.append("---")
     

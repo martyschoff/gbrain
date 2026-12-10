@@ -38,6 +38,7 @@ import export_v2
 import entity_pages
 import chat_digest
 import public_sources
+import public_infra
 import email_digest
 import csv, io
 from zoneinfo import ZoneInfo
@@ -591,6 +592,12 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
                 if hits:
                     sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
                     _rl("failed", "secret_guard")
+                    return 7
+                # public pages: host, URL, IP and drive-path rules on the staged tree (fail closed)
+                public_hits = public_infra.scan_tree(os.path.join(staging, "public")) if public_files else []
+                if public_hits:
+                    sys.stderr.write("refusing: infra rule hit in staged public pages (%d files)\n" % len({h[0] for h in public_hits}))
+                    _rl("failed", "public_infra_guard")
                     return 7
                 # swap
                 backup = out_dir + ".bak"
