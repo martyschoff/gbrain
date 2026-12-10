@@ -37,9 +37,11 @@ SKIPPED_TYPES = {
 }
 
 FINANCE_RE = re.compile(
-    r"\b(?:cfo|finance|financial|portfolio|brokerage|holdings?|investments?"
-    r"|stocks?|etfs?|401k|401\(k\)|banks?|banking|taxes|tax|wealth"
-    r"|trading|crypto)\b", re.I)
+    r"\b(?:cfo|finances?|financial|portfolios?|brokerage|holdings?"
+    r"|investments?|investing|stocks|stock\s+market|stock\s+prices?"
+    r"|share\s+prices?|tickers?|etfs?|401\s*\(?k\)?|iras?"
+    r"|bank\s+accounts?|bank\s+balances?|bank\s+statements?|banking"
+    r"|tax(?:es)?|tax\s+returns?|wealth|cryptos?|cryptocurrencies)\b", re.I)
 
 EXTRA_PRIVACY = [
     re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?!\d|\.\d)"),       # IPv4
@@ -48,6 +50,8 @@ EXTRA_PRIVACY = [
     re.compile(r"\btail[0-9a-f]{4,}\b", re.I),
     re.compile(r"\b(?:dob|d\.o\.b\.?|born|birth\s*day|birthdate|date of birth)\b", re.I),
 ]
+
+_VERSION_PREFIX_RE = re.compile(r"\b(?:versions?|ver\.?|v\.?)\s*$", re.I)
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
@@ -68,20 +72,37 @@ def entity_slug(value):
 def _is_ipv4_candidate(m):
     try:
         ipaddress.IPv4Address(m.group(1))
-        return True
     except (ValueError, IndexError):
         return False
+    # L4: a dotted quad preceded by "version"/"ver"/"v" is a version number
+    if _VERSION_PREFIX_RE.search(m.string[:m.start(1)]):
+        return False
+    return True
 
 
 def _is_ipv6_candidate(m):
-    candidate = m.group(0).strip("[]").rstrip(".:")
-    if not candidate:
+    raw = m.group(0).strip("[]")
+    if not raw:
         return False
-    try:
-        ipaddress.IPv6Address(candidate)
-    except ValueError:
-        return False
-    return "::" in candidate or candidate.count(":") == 7
+    # Build candidate strings from the raw token
+    candidates = [raw]
+    if raw.endswith("."):
+        candidates.append(raw[:-1])
+    if raw.endswith(":") and not raw.endswith("::"):
+        candidates.append(raw[:-1])
+    for c in candidates:
+        if ":" not in c:
+            continue
+        # L2: must contain at least one decimal digit to count as IPv6
+        if not any(ch.isdigit() for ch in c):
+            continue
+        try:
+            ipaddress.IPv6Address(c)
+        except ValueError:
+            continue
+        if "::" in c or c.count(":") == 7:
+            return True
+    return False
 
 
 def privacy_filter(text):
@@ -269,8 +290,8 @@ def _prune_dangling_links(pages):
         text = pages[path].decode("utf-8")
         if not text.startswith("---\n"):
             continue
-        body_start = text.index("\n---\n", 3)
-        if body_start < 0:
+        body_start = text.find("\n---\n", 3)
+        if body_start == -1:
             continue
         fm_text = text[4:body_start + 1]
         after_fm = text[body_start + 5:]

@@ -610,6 +610,88 @@ class TestEntityPages(unittest.TestCase):
         self.assertNotIn("bot", fm)
         self.assertIn("schedule", fm)
 
+    def test_privacy_ipv6_trailing_double_colon(self):
+        samples_dropped = [
+            "Subnet fd00::",
+            "route 2001:db8:1:2:3:4:5::",
+            "fd7a:115c:a1e0::",
+            "2001:db8::",
+            "1::",
+            "subnet fd00::.",
+        ]
+        for sample in samples_dropped:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertGreater(dropped, 0,
+                               f"privacy_filter did not drop {sample!r}")
+        # End-to-end: build_entity_pages must scrub IPv6 addresses
+        bot_dir = write_bot(self.tmp, "nb",
+                            profile={"name": "Net", "title": "Network",
+                                     "description": "Watches subnet fd7a:115c:a1e0:: and 2001:db8::"})
+        pages, report = entity_pages.build_entity_pages({"nb": bot_dir}, {})
+        page_text = pages["bots/nb.md"].decode()
+        self.assertNotIn("fd7a:115c:a1e0", page_text)
+        self.assertNotIn("2001:db8", page_text)
+
+    def test_finance_keywords_need_context(self):
+        not_profile_only = [
+            ("Stock photo helper", ""),
+            ("Trading-card collection tracker", ""),
+            ("Helper", "Uses bank of design templates"),
+        ]
+        for title, description in not_profile_only:
+            profile = {"title": title, "description": description}
+            self.assertFalse(
+                entity_pages.is_profile_only("b", profile, ()),
+                f"is_profile_only should be False for {title!r} / {description!r}")
+        is_profile_only_cases = [
+            ("Budget helper", "Tracks stocks, ETF and 401k balances"),
+            ("Banking assistant", ""),
+            ("Helper", "Checks bank balances"),
+            ("Accountant", "Does taxes and 401(k)"),
+            ("CFO assistant", ""),
+            ("Helper", "Watches my Holdings and stocks"),
+        ]
+        for title, description in is_profile_only_cases:
+            profile = {"title": title, "description": description}
+            self.assertTrue(
+                entity_pages.is_profile_only("b", profile, ()),
+                f"is_profile_only should be True for {title!r} / {description!r}")
+
+    def test_privacy_ipv6_prose_double_colon_kept(self):
+        kept_samples = ["a::b", "Foo::bar", "namespace::method"]
+        for sample in kept_samples:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertEqual(dropped, 0,
+                             f"privacy_filter unexpectedly dropped {sample!r}")
+        dropped_samples = ["fe80::1", "fd00::"]
+        for sample in dropped_samples:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertGreater(dropped, 0,
+                               f"privacy_filter did not drop {sample!r}")
+
+    def test_prune_dangling_links_no_closing_frontmatter(self):
+        pg = {"bots/a.md": b"---\ntype: bot\nno end"}
+        original = dict(pg)
+        entity_pages._prune_dangling_links(pg)
+        self.assertEqual(pg, original)
+
+    def test_privacy_version_dotted_quad_kept(self):
+        kept_samples = ["version 1.2.3.4", "v1.2.3.4"]
+        for sample in kept_samples:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertEqual(dropped, 0,
+                             f"privacy_filter unexpectedly dropped {sample!r}")
+        dropped_samples = ["192.0.2.10", "Host is 192.0.2.20. Check it."]
+        for sample in dropped_samples:
+            text = sample + "\nplain line\n"
+            kept, dropped = entity_pages.privacy_filter(text)
+            self.assertGreater(dropped, 0,
+                               f"privacy_filter did not drop {sample!r}")
+
     # ==================================================================
     # 8. Determinism
     # ==================================================================
