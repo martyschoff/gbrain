@@ -391,6 +391,7 @@ describe('multi-account drops', () => {
     write(join(drop, 'models', 'x.md'), 'models');
     write(join(drop, 'routines', 'x.md'), 'routines');
     write(join(drop, 'repos', 'x.md'), 'repos');
+    write(join(drop, 'public', 'x.md'), 'public');
     write(join(drop, 'model-usage', 'x.md'), 'model-usage');
     writeBot(join(drop, 'bot-a'), 'account-a', 'bot-a', goodFiles('bot-a'));
     mkdirSync(join(drop, 'bot-b'));
@@ -404,6 +405,7 @@ describe('multi-account drops', () => {
     expect(result.summaryText).not.toContain('export account-a/models');
     expect(result.summaryText).not.toContain('export account-a/routines');
     expect(result.summaryText).not.toContain('export account-a/repos');
+    expect(result.summaryText).not.toContain('export account-a/public');
     expect(result.summaryText).not.toContain('export account-a/model-usage');
     expect(result.summaryText).toContain('export account-a/bot-b: missing manifest');
     expect(result.summaryText).toContain('export account-a/bot-c: bad manifest');
