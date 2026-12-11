@@ -170,31 +170,38 @@ def build_fleet_pages(cfg: Dict[str, Any], roots: Dict[str, str]) -> Tuple[Dict[
             always_on_machines.append(name)
     
     # Build plan body
-    plan_body_lines = ["# Fleet low-power plan", ""]
-    plan_body_lines.append("## Always on")
-    for machine in sorted(always_on_machines):
-        if machine not in machines:
-            plan_body_lines.append(f"- {machine} (not in the models file)")
-        else:
-            aliases_list = all_aliases.get(machine, [])
-            if aliases_list:
-                plan_body_lines.append(f"- {machine} (alias: {', '.join(aliases_list)})")
-            else:
-                plan_body_lines.append(f"- {machine}")
-                
-    plan_body_lines.append("")
-    plan_body_lines.append("## On demand (big chores only)")
-    if on_demand_machines:
-        for machine in sorted(on_demand_machines):
-            aliases_list = all_aliases.get(machine, [])
-            if aliases_list:
-                plan_body_lines.append(f"- {machine} (alias: {', '.join(aliases_list)})")
-            else:
-                plan_body_lines.append(f"- {machine}")
+    if report["fleet_source"] in ("missing_root", "missing"):
+        plan_body = (
+            "# Fleet low-power plan\n\n"
+            "_The fleet source (models file) was not available when this page was built, "
+            "so the plan is not listed here._"
+        )
     else:
-        plan_body_lines.append("_None._")
-    
-    plan_body = "\n".join(plan_body_lines)
+        plan_body_lines = ["# Fleet low-power plan", ""]
+        plan_body_lines.append("## Always on")
+        for machine in sorted(always_on_machines):
+            if machine not in machines:
+                plan_body_lines.append(f"- {machine} (not in the models file)")
+            else:
+                aliases_list = all_aliases.get(machine, [])
+                if aliases_list:
+                    plan_body_lines.append(f"- {machine} (alias: {', '.join(aliases_list)})")
+                else:
+                    plan_body_lines.append(f"- {machine}")
+
+        plan_body_lines.append("")
+        plan_body_lines.append("## On demand (big chores only)")
+        if on_demand_machines:
+            for machine in sorted(on_demand_machines):
+                aliases_list = all_aliases.get(machine, [])
+                if aliases_list:
+                    plan_body_lines.append(f"- {machine} (alias: {', '.join(aliases_list)})")
+                else:
+                    plan_body_lines.append(f"- {machine}")
+        else:
+            plan_body_lines.append("_None._")
+
+        plan_body = "\n".join(plan_body_lines)
     
     # Build frontmatter
     frontmatter_lines = []

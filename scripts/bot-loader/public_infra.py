@@ -10,15 +10,15 @@ from typing import Any
 _TAIL = r"""[^\s`'")\]|<>]"""
 
 REDACT_RULES: list[dict[str, str]] = [
-    {"label": "unc_path", "regex": r"""\\\\[A-Za-z0-9_.-]+\\(?:(?:(?:[^\\`'")\]|<>\n\s]+|[ ](?=[^\\`'")\]|<>\n\s]+\\))+(?:\\(?:[^\\`'")\]|<>\n\s]+|[ ](?=[^\\`'")\]|<>\n\s]+\\))+)*)*)?\\*(?<![.,;:])""", "replacement": "<path>"},
-    {"label": "drive_path", "regex": r"""(?<![A-Za-z0-9])[A-Za-z]:\\(?:(?:(?:[^\\`'")\]|<>\n\s]+|[ ](?=[^\\`'")\]|<>\n\s]+\\))+(?:\\(?:[^\\`'")\]|<>\n\s]+|[ ](?=[^\\`'")\]|<>\n\s]+\\))+)*)*)?\\*(?<![.,;:])""", "replacement": "<path>"},
-    {"label": "drive_path_fwd", "regex": r"""(?<![A-Za-z0-9:/])(?:[A-Za-z]:/|//)(?=[A-Za-z][A-Za-z0-9_.$-]*/)(?:(?:[^/`'")\]|<>\n\s]+|[ ](?=[^/`'")\]|<>\n\s]+/))+(?:/(?:[^/`'")\]|<>\n\s]+|[ ](?=[^/`'")\]|<>\n\s]+/))+)*)(?<![.,;:])""", "replacement": "<path>"},
-    {"label": "box_path", "regex": r"""(?<![A-Za-z0-9_.~-])(?:/workspace(?![A-Za-z0-9_-])|/(?:home|root|mnt|srv|opt|Users|Volumes)(?=/))(?:/(?:[^/`'")\]|<>\n\s]+|[ ](?=[^/`'")\]|<>\n\s]+/))+)*(?<![.,;:])""", "replacement": "<path>"},
+    {"label": "unc_path", "regex": r"""\\\\[A-Za-z0-9_.-]+\\(?:(?:(?:[^\\`'")\]|<>\n\s,;]+|[ ](?=[^\\`'")\]|<>\n\s,;]+\\))+(?:\\(?:[^\\`'")\]|<>\n\s,;]+|[ ](?=[^\\`'")\]|<>\n\s,;]+\\))+)*)*)?\\*(?<![.,;:])""", "replacement": "<path>"},
+    {"label": "drive_path", "regex": r"""(?<![A-Za-z0-9])[A-Za-z]:\\(?:(?:(?:[^\\`'")\]|<>\n\s,;]+|[ ](?=[^\\`'")\]|<>\n\s,;]+\\))+(?:\\(?:[^\\`'")\]|<>\n\s,;]+|[ ](?=[^\\`'")\]|<>\n\s,;]+\\))+)*)*)?\\*(?<![.,;:])""", "replacement": "<path>"},
+    {"label": "drive_path_fwd", "regex": r"""(?<![A-Za-z0-9:/])(?:[A-Za-z]:/(?=[A-Za-z][A-Za-z0-9_.$-]*/)|//(?=[A-Za-z][A-Za-z0-9_$-]*/))(?:(?:[^/`'")\]|<>\n\s,;]+|[ ](?=[^/`'")\]|<>\n\s,;]+/))+(?:/(?:[^/`'")\]|<>\n\s,;]+|[ ](?=[^/`'")\]|<>\n\s,;]+/))+)*)/*(?<![.,;:])""", "replacement": "<path>"},
+    {"label": "box_path", "regex": r"""(?<![A-Za-z0-9_.~-])(?:/workspace(?![A-Za-z0-9_-])|/(?:home|root|mnt|srv|opt|Users|Volumes)(?=/))(?:/(?:[^/`'")\]|<>\n\s,;]+|[ ](?=[^/`'")\]|<>\n\s,;]+/))+)*/*(?<![.,;:])""", "replacement": "<path>"},
     {"label": "url_port", "regex": r"(?i)https?://[^\s/`'\")\]|<>]+:\d{2,5}(?:/[^\s`'\")\]|<>]*)?", "replacement": "<url>"},
     {"label": "fqdn_private", "regex": r"(?i)\b(?:[a-z0-9-]+\.)+(?:ts\.net|local|lan|internal|intranet|home\.arpa|localdomain|corp)\b(?!\.[A-Za-z0-9])(?::\d{2,5}\b)?", "replacement": "<host>"},
     {"label": "tailnet_id", "regex": r"(?i)\btail[0-9a-f]{6}\b", "replacement": "<tailnet>"},
     {"label": "win_hostname", "regex": r"\b(?:DESKTOP|LAPTOP)-[A-Z0-9]{5,}\b", "replacement": "<host>"},
-    {"label": "host_port", "regex": r"(?<![\w/.:-])(?!(?:qwen|gpt|llama|gemma|tev|nimble|mistral|phi|deepseek|lfm|nemotron|codellama|mixtral)[a-z0-9._-]*:)(?![A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|md|json|txt|sh|yml|yaml|toml|css|html|go|rs|rb|java|kt|swift|c|h|cpp|ps1):)[A-Za-z][A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*:(?:\s?\d{4,5}|\d{2,3})(?![\w:.-]|\.\d|,\d)", "replacement": "<host:port>"},
+    {"label": "host_port", "regex": r"(?<![\w/.:-])(?!(?:qwen|gpt|llama|gemma|tev|nimble|mistral|phi|deepseek|lfm|nemotron|codellama|mixtral)[a-z0-9._-]*:)(?![A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|md|json|txt|sh|yml|yaml|toml|css|html|go|rs|rb|java|kt|swift|c|h|cpp|ps1):)(?![A-Za-z][A-Za-z0-9-]:\d{2,3}(?![\d]))(?![A-Z]{2}:\d{2,3}(?![\d]))(?![vV]\d+:\d{2,3}(?![\d]))[A-Za-z][A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*:(?:\s?\d{4,5}|\d{2,3})(?![\w:.-]|\.\d|,\d)", "replacement": "<host:port>"},
     {"label": "port_token", "regex": r"(?<![\w:/.-])(?:(`):\d{2,5}\1|:\d{4,5}\b(?!\.\d))", "replacement": r"\1<port>\1"},
     {"label": "port_words", "regex": r"(?i)(\bports?\s+(?:number\s+)?)\d{2,5}\b(?:\s*[-\u2013]\s*\d{1,5}\b)?(?:\s*(?:,|or|and)\s*\d{2,5}\b(?:\s*[-\u2013]\s*\d{1,5}\b)?)*", "replacement": r"\1<port>"},
     {"label": "mac_addr", "regex": r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "replacement": "<mac>"},

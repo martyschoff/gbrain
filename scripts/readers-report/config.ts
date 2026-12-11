@@ -125,6 +125,24 @@ function validateKeyFilePath(val: string): void {
   if (/\s/.test(val) || /[\x00-\x1f\x7f]/.test(val)) {
     throw new ConfigError('sender.key_file must be a file path');
   }
+
+  // Low 3: reject when any path segment looks like a key token
+  const segments = val.split('/');
+  for (const seg of segments) {
+    if (seg.length === 0) continue;
+    // Reject segments starting with known key prefixes
+    if (/^(am_|sk-|gbft_)/.test(seg)) {
+      throw new ConfigError('sender.key_file must be a file path');
+    }
+    // Reject segments that look like random tokens: 32+ chars, alphanumeric+_- with both letters and digits
+    if (seg.length >= 32 && /^[A-Za-z0-9_\-]+$/.test(seg)) {
+      const hasLetter = /[A-Za-z]/.test(seg);
+      const hasDigit = /[0-9]/.test(seg);
+      if (hasLetter && hasDigit) {
+        throw new ConfigError('sender.key_file must be a file path');
+      }
+    }
+  }
 }
 
 function validateEmailList(addrs: string[], fieldName: string): void {
