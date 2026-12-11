@@ -81,7 +81,7 @@ export function loadAgentMailKey(keyFile: string, deps: KeyDeps): string {
   // 3. Real path: use fd-based approach to close TOCTOU
   let fd: number | undefined;
   try {
-    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
     fd = fs.openSync(keyFile, flags);
 
     // On platforms without O_NOFOLLOW, check for symlink via lstat

@@ -130,15 +130,37 @@ function validateKeyFilePath(val: string): void {
   const segments = val.split('/');
   for (const seg of segments) {
     if (seg.length === 0) continue;
-    // Reject segments starting with known key prefixes
-    if (/^(am_|sk-|gbft_)/.test(seg)) {
+
+    // (a) Prefix check: reject only real token shapes
+    // am_ or gbft_ followed by 16+ chars from [A-Za-z0-9_-], no '.' in segment
+    if (/^(am_|gbft_)[A-Za-z0-9_-]{16,}$/.test(seg) && !seg.includes('.')) {
       throw new ConfigError('sender.key_file must be a file path');
     }
-    // Reject segments that look like random tokens: 32+ chars, alphanumeric+_- with both letters and digits
+    // sk- followed by 16+ chars from [A-Za-z0-9_-], no '.' in segment
+    if (/^sk-[A-Za-z0-9_-]{16,}$/.test(seg) && !seg.includes('.')) {
+      throw new ConfigError('sender.key_file must be a file path');
+    }
+
+    // (b) Long-segment check: 32+ chars from [A-Za-z0-9_-] with both letters and digits,
+    // except UUID or pure hex
     if (seg.length >= 32 && /^[A-Za-z0-9_\-]+$/.test(seg)) {
       const hasLetter = /[A-Za-z]/.test(seg);
       const hasDigit = /[0-9]/.test(seg);
       if (hasLetter && hasDigit) {
+        // UUID exemption
+        const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(seg);
+        // Pure hex exemption (32+ hex chars, no other characters)
+        const isPureHex = /^[0-9a-fA-F]{32,}$/.test(seg);
+        if (!isUUID && !isPureHex) {
+          throw new ConfigError('sender.key_file must be a file path');
+        }
+      }
+    }
+
+    // (c) Base64-like segment: 32+ chars from [A-Za-z0-9_\-+/=] containing at least one '+' or '='
+    if (seg.length >= 32 && /^[A-Za-z0-9_\-+/=]{32,}$/.test(seg)) {
+      const hasPlusOrEquals = /[+=]/.test(seg);
+      if (hasPlusOrEquals) {
         throw new ConfigError('sender.key_file must be a file path');
       }
     }

@@ -208,7 +208,8 @@ describe('N1: fallback log order in AgentMailSender', () => {
 
   function makeMessage(): Message {
     return {
-      to: 'test@example.com',
+      from: 'sender@example.com',
+      to: ['test@example.com'],
       subject: 'Test',
       text: 'hello',
       html: '<p>hello</p>',
