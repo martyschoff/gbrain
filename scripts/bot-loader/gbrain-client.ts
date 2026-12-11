@@ -24,11 +24,26 @@ export interface PutOutcome {
   detail?: string;
 }
 
+/** Parsed read of `gbrain sources writer status --source <id> --json`. */
+export interface WriterStatusRead {
+  /** false when the command failed, timed out, or stdout was not one JSON object. */
+  ok: boolean;
+  detail?: string;
+  /** Sum of `queue[].count` for rows whose `state` is queued, deferred, running or recovering. */
+  outstanding: number;
+  /** `blockers[]` rows that are stuck: non-empty string `blocked_reason`, or `claimable_here === false`. */
+  blocked: { requestId: string; state: string; reason: string }[];
+  /** `capacity[]` rows with `resource === 'outstanding_count'` and `approaching_capacity === true`. */
+  nearCapacity: { scope: string; used: number; limit: number }[];
+}
+
 export interface BrainClient {
   ensureSource(source: string, directory: string): Promise<{ ok: boolean; detail?: string }>;
   putPage(source: string, slug: string, file: string, expectedRevision?: string): Promise<PutOutcome>;
   /** Read the current page revision. Optional so older test doubles still compile. */
   getRevision?(source: string, slug: string): Promise<{ ok: boolean; revision?: string; code?: string }>;
+  /** Read writer queue status. Optional so older test doubles still compile. */
+  writerStatus?(source: string): Promise<WriterStatusRead>;
   counts(sources: string[], bots: { source: string; bot: string }[], manifest: Manifest): Promise<PageCounts>;
 }
 
@@ -44,7 +59,7 @@ export interface SpawnResult {
   timedOut?: boolean;
 }
 
-export type SpawnFn = (argv: string[]) => Promise<SpawnResult>;
+export type SpawnFn = (argv: string[], options?: { capBytes?: number }) => Promise<SpawnResult>;
 
 export function putArgv(bin: string, source: string, slug: string, file: string, expectedRevision?: string): string[] {
   const argv = [bin, 'put', slug, '--source', source, '--file', file];
@@ -53,18 +68,25 @@ export function putArgv(bin: string, source: string, slug: string, file: string,
   return argv;
 }
 
+/** Metadata-only read: `--body none` skips the page body so the output stays small. */
 export function getArgv(bin: string, source: string, slug: string): string[] {
-  return [bin, 'get', slug, '--source', source, '--json'];
+  return [bin, 'get', slug, '--source', source, '--body', 'none', '--json'];
 }
 
 export function addSourceArgv(bin: string, source: string, directory: string): string[] {
   return [bin, 'sources', 'add', source, '--path', directory, '--name', source, '--no-federated', '--force', '--json'];
 }
 
+export function writerStatusArgv(bin: string, source: string): string[] {
+  return [bin, 'sources', 'writer', 'status', '--source', source, '--json'];
+}
+
 const ALREADY = /already registered|already exists|duplicate key/i;
 const PENDING_EXIT = 10;
 const CLI_SNIP = 300;
 const PIPE_CAP = 8 * 1024;
+/** Larger cap for the writer status read, whose JSON lists every queued request. */
+export const WRITER_STATUS_CAP = 512 * 1024;
 
 /** Status words. Any other value after a secret key is redacted. */
 const NON_SECRET_VALUE = new Set([
@@ -300,9 +322,9 @@ function failureDetail(result: SpawnResult): string {
   return line ? `${head}, ${line}` : head;
 }
 
-function pushCapped(chunks: Buffer[], state: { n: number }, chunk: Buffer): void {
-  if (state.n >= PIPE_CAP) return;
-  const room = PIPE_CAP - state.n;
+function pushCapped(chunks: Buffer[], state: { n: number }, chunk: Buffer, cap: number): void {
+  if (state.n >= cap) return;
+  const room = cap - state.n;
   const slice = chunk.length > room ? chunk.subarray(0, room) : chunk;
   chunks.push(slice);
   state.n += slice.length;
@@ -311,8 +333,9 @@ function pushCapped(chunks: Buffer[], state: { n: number }, chunk: Buffer): void
 /** Default bound for one gbrain child. A timeout kills it and the run releases the loader lock. */
 export const SPAWN_TIMEOUT_MS = 120_000;
 
-export function spawnGbrain(argv: string[], options: { timeoutMs?: number } = {}): Promise<SpawnResult> {
+export function spawnGbrain(argv: string[], options: { timeoutMs?: number; capBytes?: number } = {}): Promise<SpawnResult> {
   const timeoutMs = Number.isFinite(options.timeoutMs) && (options.timeoutMs ?? 0) > 0 ? options.timeoutMs! : SPAWN_TIMEOUT_MS;
+  const cap = Number.isFinite(options.capBytes) && (options.capBytes ?? 0) > 0 ? options.capBytes! : PIPE_CAP;
   return new Promise((resolvePromise) => {
     // argv is the command. It is not copied into the result or the diagnostic.
     let settled = false;
@@ -331,8 +354,8 @@ export function spawnGbrain(argv: string[], options: { timeoutMs?: number } = {}
     const err: Buffer[] = [];
     const outBytes = { n: 0 };
     const errBytes = { n: 0 };
-    child.stdout.on('data', (chunk: Buffer) => pushCapped(out, outBytes, chunk));
-    child.stderr.on('data', (chunk: Buffer) => pushCapped(err, errBytes, chunk));
+    child.stdout.on('data', (chunk: Buffer) => pushCapped(out, outBytes, chunk, cap));
+    child.stderr.on('data', (chunk: Buffer) => pushCapped(err, errBytes, chunk, cap));
     timer = setTimeout(() => {
       timedOut = true;
       try { child.kill('SIGTERM'); } catch { /* already gone */ }
@@ -378,8 +401,8 @@ export function manifestCounts(sources: string[], bots: { source: string; bot: s
   return { sources: sourceCounts, bots: botCounts, via: 'pages written by the loader (manifest)' };
 }
 
-export function createGbrainClient(bin: string, spawnFn?: SpawnFn, options?: { timeoutMs?: number }): BrainClient {
-  const spawn = spawnFn ?? ((argv: string[]) => spawnGbrain(argv, options));
+export function createGbrainClient(bin: string, spawnFn?: SpawnFn, options?: { timeoutMs?: number; capBytes?: number }): BrainClient {
+  const spawn: SpawnFn = spawnFn ?? ((argv, extra) => spawnGbrain(argv, { ...options, ...extra }));
   return {
     async ensureSource(source, directory) {
       const result = await spawn(addSourceArgv(bin, source, directory));
@@ -402,6 +425,13 @@ export function createGbrainClient(bin: string, spawnFn?: SpawnFn, options?: { t
       }
       const code = errorCode(result);
       return { ok: false, ...(code ? { code } : {}) };
+    },
+    async writerStatus(source) {
+      const result = await spawn(writerStatusArgv(bin, source), { capBytes: WRITER_STATUS_CAP });
+      if (result.timedOut || result.code !== 0) {
+        return { ok: false, detail: failureDetail(result), outstanding: 0, blocked: [], nearCapacity: [] };
+      }
+      return parseWriterStatus(result.stdout);
     },
     async counts(sources, bots, manifest) {
       // stats and list call connectEngine. Never spawn them; the manifest is the count.
@@ -449,4 +479,55 @@ function errorCode(result: SpawnResult): string | undefined {
     if (CODE.test(raw)) return raw;
   }
   return undefined;
+}
+
+const ACTIVE_STATES = new Set(['queued', 'deferred', 'running', 'recovering']);
+
+/** Parse the JSON object from `gbrain sources writer status --json` stdout. */
+export function parseWriterStatus(stdout: string): WriterStatusRead {
+  const doc = jsonObject(stdout);
+  if (!doc) return { ok: false, detail: 'writer status was not JSON', outstanding: 0, blocked: [], nearCapacity: [] };
+
+  let outstanding = 0;
+  const queue = Array.isArray(doc.queue) ? doc.queue : [];
+  for (const row of queue) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const r = row as Record<string, unknown>;
+    if (typeof r.state === 'string' && ACTIVE_STATES.has(r.state)) {
+      outstanding += Number(r.count) || 0;
+    }
+  }
+
+  const blocked: WriterStatusRead['blocked'] = [];
+  const blockers = Array.isArray(doc.blockers) ? doc.blockers : [];
+  for (const row of blockers) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const r = row as Record<string, unknown>;
+    const reason = typeof r.blocked_reason === 'string' && r.blocked_reason !== ''
+      ? r.blocked_reason
+      : r.claimable_here === false ? 'not claimable' : '';
+    if (reason) {
+      blocked.push({
+        requestId: typeof r.request_id === 'string' ? r.request_id : '',
+        state: typeof r.state === 'string' ? r.state : '',
+        reason,
+      });
+    }
+  }
+
+  const nearCapacity: WriterStatusRead['nearCapacity'] = [];
+  const capacity = Array.isArray(doc.capacity) ? doc.capacity : [];
+  for (const row of capacity) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const r = row as Record<string, unknown>;
+    if (r.resource === 'outstanding_count' && r.approaching_capacity === true) {
+      nearCapacity.push({
+        scope: typeof r.scope === 'string' ? r.scope : '',
+        used: Number(r.used) || 0,
+        limit: Number(r.limit) || 0,
+      });
+    }
+  }
+
+  return { ok: true, outstanding, blocked, nearCapacity };
 }

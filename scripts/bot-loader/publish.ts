@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { isInside, writeAtomic } from './files.ts';
 import type { BrainClient, PutOutcome } from './gbrain-client.ts';
+import { backoffMs, QUEUE_RETRY, sleepMs, type QueueGuard, type QueueRetry } from './queue-guard.ts';
 import type { Manifest, ManifestEntry } from './manifest.ts';
 
 export interface PublishInput {
@@ -24,6 +25,12 @@ export interface PublishInput {
   warnings: string[];
   /** Outside every source. A loader-owned regular file is moved here. */
   holdDir?: string;
+  /** Optional writer-queue guard for this source. */
+  queue?: QueueGuard;
+  /** Injectable sleep for backoff tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Override retry parameters for queue_capacity backoff. */
+  queueRetry?: QueueRetry;
 }
 
 export type PublishResult =
@@ -35,13 +42,22 @@ export type PublishResult =
 /**
  * Stage the page outside the source and put from that file.
  * `--force` is not used. A stored revision is sent as `--expected-revision`.
- * `revision_required` is retried once with the revision `gbrain get` returns.
- * A later conflict warns and skips; the caller counts that skip as a failure.
+ * Both `revision_required` and `revision_conflict` re-read the current revision
+ * and retry once; a later conflict warns and skips.
+ * `queue_capacity` is retried with bounded exponential backoff, then reported
+ * as a failed put with an ALERT line.
+ * A blocked or backed-up writer stops puts for that source for the rest of the run.
  * An unindexed regular file is moved aside only when this origin's manifest
  * entry names that path and no in-brain entry shares it. Nothing else is moved,
  * and the loader does not sync the source.
  */
 export async function publishPage(input: PublishInput): Promise<PublishResult> {
+  const stop = await input.queue?.gate(input.source);
+  if (stop) {
+    pushOnce(input.warnings, stop);
+    input.warnings.push(`put failed ${input.slug} (writer queue stopped)`);
+    return { status: 'failed' };
+  }
   if (blockedOccupant(input)) {
     input.warnings.push(`put failed ${input.slug} (not a regular file)`);
     return { status: 'failed' };
@@ -49,17 +65,19 @@ export async function publishPage(input: PublishInput): Promise<PublishResult> {
   const staged = join(input.stageDir, `${randomBytes(8).toString('hex')}.md`);
   writeAtomic(staged, input.body, 0o600);
   const expected = await revisionToSend(input);
-  let outcome = await input.brain.putPage(input.source, input.slug, staged, expected);
+  let sent = expected;
+  let outcome = await putWithRetry(input, staged, sent);
   if (outcome.ok || outcome.pending) return finish(input, outcome);
   if (outcome.code === 'source_changed') {
     const recovered = await recoverOwnedFile(input, staged);
     if (recovered) return recovered;
     if (outcome.code === 'source_changed') return fail(input, outcome);
   }
-  if (outcome.code === 'revision_required') {
+  if (outcome.code === 'revision_required' || outcome.code === 'revision_conflict') {
     const rev = await readRevision(input);
-    if (rev && rev !== expected) {
-      outcome = await input.brain.putPage(input.source, input.slug, staged, rev);
+    if (rev && rev !== sent) {
+      sent = rev;
+      outcome = await putWithRetry(input, staged, sent);
       if (outcome.ok || outcome.pending) return finish(input, outcome);
     }
   }
@@ -74,7 +92,7 @@ async function recoverOwnedFile(input: PublishInput, staged: string): Promise<Pu
   if (!ownedUnindexedFile(input)) return null;
   const held = relocateLoaderFile(input);
   if (!held) return null;
-  const outcome = await input.brain.putPage(input.source, input.slug, staged, await readRevision(input));
+  const outcome = await putWithRetry(input, staged, await readRevision(input));
   if (outcome.ok || outcome.pending) return finish(input, outcome);
   if (!existsSync(input.canonicalPath)) restoreHeld(held, input.canonicalPath);
   if (outcome.code === 'revision_conflict' || outcome.code === 'revision_required') {
@@ -87,6 +105,28 @@ async function recoverOwnedFile(input: PublishInput, staged: string): Promise<Pu
 function fail(input: PublishInput, outcome: PutOutcome): PublishResult {
   input.warnings.push(`put failed ${input.slug} (${outcome.detail ?? 'exit 1'})`);
   return { status: 'failed' };
+}
+
+/** Push a warning line only once (deduplicated). */
+function pushOnce(list: string[], line: string): void {
+  if (!list.includes(line)) list.push(line);
+}
+
+/** Put a page with retry on queue_capacity. */
+async function putWithRetry(input: PublishInput, staged: string, revision: string | undefined): Promise<PutOutcome> {
+  const opts = input.queueRetry ?? QUEUE_RETRY;
+  let outcome = await input.brain.putPage(input.source, input.slug, staged, revision);
+  let retry = 0;
+  while (!outcome.ok && !outcome.pending && outcome.code === 'queue_capacity' && retry < opts.attempts) {
+    await (input.sleep ?? sleepMs)(backoffMs(retry, opts));
+    retry++;
+    outcome = await input.brain.putPage(input.source, input.slug, staged, revision);
+  }
+  if (!outcome.ok && !outcome.pending && outcome.code === 'queue_capacity') {
+    const alert = await input.queue?.trip(input.source);
+    pushOnce(input.warnings, alert ?? `ALERT writer queue full source=${input.source}: queue_capacity persisted after ${opts.attempts} retries; page ${input.slug} not written`);
+  }
+  return outcome;
 }
 
 async function finish(input: PublishInput, outcome: PutOutcome): Promise<PublishResult> {
