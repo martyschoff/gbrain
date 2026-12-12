@@ -9,6 +9,7 @@ import type { BrainClient } from './gbrain-client.ts';
 import { createGbrainClient } from './gbrain-client.ts';
 import { readManifest, writeManifest, type Manifest, type ManifestEntry } from './manifest.ts';
 import { openStage, publishPage, type PublishResult } from './publish.ts';
+import { createQueueGuard, type QueueGuard } from './queue-guard.ts';
 import { bodyForExtension, pageSlug, renderPage, sha256 } from './render.ts';
 import { checkFailClosed, type PlannedFile } from './fail-closed.ts';
 import { planExportRoots, type ExportPage } from './multi-account.ts';
@@ -38,6 +39,7 @@ interface PublishEnv {
   holdDir?: string;
   warnings: string[];
   statePath: string;
+  queue: QueueGuard;
 }
 
 function mdRelative(relativePosix: string): string {
@@ -167,6 +169,7 @@ async function runLocked(config: LoaderConfig, brain: BrainClient, now: Date, se
     ...(holdOutside ? { holdDir } : {}),
     warnings,
     statePath: config.statePath,
+    queue: createQueueGuard(brain),
   };
   try {
   const seen = new Set<string>();
@@ -261,7 +264,7 @@ async function runLocked(config: LoaderConfig, brain: BrainClient, now: Date, se
           if (!slug.startsWith(`${bot.id}/`) || !isInside(group.targetRoot, output)) throw new Error('route check failed');
           const published = await publishPage({
             brain, source: group.source, slug, canonicalPath: output, body: page, stageDir: env.stageDir,
-            prior, manifest, warnings, holdDir: env.holdDir,
+            prior, manifest, warnings, holdDir: env.holdDir, queue: env.queue,
           });
           const wrote = notePublish(manifest, summary, file.absolute, prior, {
             sha256: digest,
@@ -404,7 +407,7 @@ async function commitPlanned(
   if (!isInside(group.targetRoot, output)) throw new Error('route check failed');
   const published = await publishPage({
     brain, source: group.source, slug, canonicalPath: output, body: page, stageDir: env.stageDir,
-    prior, manifest, warnings: env.warnings, holdDir: env.holdDir,
+    prior, manifest, warnings: env.warnings, holdDir: env.holdDir, queue: env.queue,
   });
   return notePublish(manifest, summary, file.absolute, prior, {
     sha256: digest,
@@ -452,7 +455,7 @@ async function commitExport(
   if (pageSlug(`${page.account}/${page.botId}/${relativeMd}`) !== slug) throw new Error('slug drifted from the output path');
   const published = await publishPage({
     brain, source: page.source, slug, canonicalPath: output, body: rendered, stageDir: env.stageDir,
-    prior, manifest, warnings: env.warnings, holdDir: env.holdDir,
+    prior, manifest, warnings: env.warnings, holdDir: env.holdDir, queue: env.queue,
   });
   return notePublish(manifest, summary, page.absolute, prior, {
     sha256: digest,
