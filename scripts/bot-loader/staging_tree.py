@@ -18,7 +18,7 @@ def _validate_rel(rel: str) -> None:
     if os.path.isabs(rel):
         raise ValueError(f"absolute path: {rel!r}")
     for part in rel.split("/"):
-        if not part or part == "..":
+        if not part or part == ".." or part == ".":
             raise ValueError(f"bad path component in {rel!r}")
 
 
@@ -34,6 +34,22 @@ def _copytree_nosymlink(src: str, dst: str) -> None:
             _copytree_nosymlink(s, d)
         else:
             shutil.copy2(s, d)
+
+
+def _has_finished_bot(staging: str) -> bool:
+    """Return True if *staging* contains at least one finished bot folder."""
+    try:
+        for entry in os.listdir(staging):
+            if entry.startswith("."):
+                continue
+            full = os.path.join(staging, entry)
+            if os.path.isdir(full) and os.path.isfile(
+                os.path.join(full, "manifest.json")
+            ):
+                return True
+    except OSError:
+        pass
+    return False
 
 
 class StagingTree:
@@ -67,10 +83,13 @@ class StagingTree:
             raise ValueError("staging path is inside or equals out_dir")
         leftover = False
         if os.path.exists(self._staging):
-            if os.path.exists(self._partial):
-                shutil.rmtree(self._partial)
-            os.rename(self._staging, self._partial)
-            leftover = True
+            if _has_finished_bot(self._staging):
+                if os.path.exists(self._partial):
+                    shutil.rmtree(self._partial)
+                os.rename(self._staging, self._partial)
+                leftover = True
+            else:
+                shutil.rmtree(self._staging)
         os.makedirs(self._staging, mode=0o700, exist_ok=True)
         return leftover
 
@@ -97,6 +116,7 @@ class StagingTree:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
+                os.chmod(tname, 0o644)
                 os.replace(tname, fpath)
             final = os.path.join(self._staging, name)
             old: str | None = None
@@ -132,6 +152,7 @@ class StagingTree:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            os.chmod(tname, 0o644)
             os.replace(tname, fpath)
 
     # --------------------------------------------------------- finalize_full
@@ -266,3 +287,12 @@ class StagingTree:
     def discard(self) -> None:
         if os.path.isdir(self._staging):
             shutil.rmtree(self._staging)
+
+    # --------------------------------------------------------- clear_partial
+
+    def clear_partial(self) -> None:
+        """Remove <out>.partial if it exists. Does NOT touch <out>.bak."""
+        try:
+            shutil.rmtree(self._partial)
+        except FileNotFoundError:
+            pass

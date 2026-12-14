@@ -297,21 +297,27 @@ Opt-in: set `"public_projects": true` (bundled `scripts/bot-loader/public-source
 
 ### Per-bot staging and partial publish
 
-box-export.py builds into a sibling staging directory `<out>.staging`. Each bot folder (manifest.json, profile.json, memory.md, routines.md, chat_digest.md) is written atomically—per-file temp then rename, then per-folder rename—as soon as that bot's chat map calls finish. A full run swaps staging into `<out>` in one step and keeps one previous tree in `<out>.bak`.
+box-export.py builds into a sibling staging directory `<out>.staging`. Each bot folder is written atomically (per-file temp then rename, then per-folder rename) as soon as that bot's chat map calls finish. A full run swaps staging into `<out>` in one step, keeps one previous tree in `<out>.bak`, and removes a stale `<out>.partial`.
 
-If a run stops early (hard-stop deadline, SIGTERM, or an exception), finished bots are never lost. By default `<out>` is left untouched and finished bots are kept unpublished in `<out>.partial`. Stderr reports how many. A killed process (SIGKILL) leaves `<out>.staging`; the next run moves it to `<out>.partial` first.
+If a run stops early (hard-stop deadline, SIGTERM, or an exception), finished bots are never lost. By default `<out>` is left untouched and finished bots are kept unpublished in `<out>.partial`. SIGTERM during the chat build stage stops the run this way; after the build stage SIGTERM terminates the process normally.
 
-With `--ship-partial` the exporter publishes a partial tree instead. Finished bots come from staging. Every other bot folder and account-level entry (projects/, model-usage/, email/, figurines/, …) is carried forward unchanged from the previous `<out>`. A new EXPORTED_AT is written. A root PARTIAL.json is created with fields: version, partial (true), reason, account, stamp, completed[], carried[], missing[], carried_entries[]. The secret scan runs on the composed tree first; a hit refuses the partial publish. Nothing finished means nothing is published. Exit code stays 6. The run log records status stopped with reason partial_shipped.
+With `--ship-partial` the exporter publishes a partial tree. Finished bots come from staging. Every other bot folder and account-level entry is carried forward unchanged from the previous `<out>`. A new EXPORTED_AT is written. A root PARTIAL.json is created with fields: version, partial (true), reason, account, stamp, completed[], carried[], missing[], carried_entries[]. The secret scan runs on the composed tree first. Exit code is 6. The run log records status stopped, reason partial_shipped. If the partial publish itself fails, the exporter prints "partial publish failed (<class>)", keeps finished bots unpublished in `<out>.partial`, logs status failed reason partial_ship_failed, and exits 8. If `--ship-partial` is given but nothing can be published (no finished bot, or the secret scan refuses the tree), the message says "partial publish refused: ..." and the previous `<out>` stays.
 
-Consumers: the publisher's zip allowlist must accept PARTIAL.json and figurines/ before a partial or figurines tree is published. This is not changed here.
+A leftover `<out>.staging` from a killed run is moved to `<out>.partial` only if it holds at least one finished bot folder; an empty leftover is deleted and an older `<out>.partial` is kept.
 
 ### Figurines source (text only)
 
-An optional config key `figurines` enables text export from a file share. Values are box-only; never commit real ones. Placeholder example: a JSON object with enabled true, source "smb", host "fileserver.example", share "share", path "designs", username "svc-user", password_env "SMB_PASSWORD_VAR" (the name of an environment variable; its value is never written anywhere), protocol "SMB3", timeout_s, extensions, max_depth, max_file_bytes, max_total_bytes, max_files. For tests, use source "local" with a root directory.
+An optional config key `figurines` enables text export from a file share. Values are box-only; never commit real ones. Placeholder example: a JSON object with enabled true, source "smb", host "fileserver.example", share "share", path "designs", username "svc-user", password_env "SMB_PASSWORD_VAR", protocol "SMB3", timeout_s, extensions, max_depth, max_file_bytes, max_total_bytes, max_files. For tests, use source "local" with a root directory.
 
-The exporter lists the share read-only with smbclient (cd, ls, get only). An auth file with mode 0600 is created and removed per call. Only .md, .txt, and .json files are exported per design folder into `out/figurines/<design>/...`, plus `figurines/manifest.json`. Images, 3MF, STL, and every other extension are skipped. Files over the size cap, names that fail the name rules, non-UTF-8 or NUL files, and secret file names are skipped. Every kept file goes through `line_drop.apply_line_drop`. The staged tree goes through the normal `scan_tree` check.
+The exporter lists the share read-only with smbclient (cd, ls, get only). An auth file with mode 0600 is created and removed per call. Only .md, .txt, and .json files are exported per design folder into `out/figurines/<design>/...`, plus `figurines/manifest.json`. Other extensions are skipped. Files over the size cap, names that fail the name rules, non-UTF-8 or NUL files, and secret file names are skipped. Every kept file goes through `line_drop.apply_line_drop`. The staged tree goes through the normal `scan_tree` check.
 
-If the share is unreachable the previous `out/figurines` tree is carried forward and the run continues. Stderr prints: "figurines: source unavailable; previous figurines kept".
+If the share is unreachable, times out, smbclient is missing, or a file cannot be read, the source counts as unavailable, the previous `out/figurines` is carried forward, and the run continues. Error messages never include the host, share, or auth-file path.
+
+`--dry-run` does not contact the SMB share. With an smb figurines source it prints "dry-run figurines: skipped (smb source is read only in a real run)"; a local source is still read.
+
+### Follow-up required before enabling figurines or --ship-partial
+
+The publisher (personalgrok gbrain-box-export/publish-box-export.sh) must be changed first. Its zip allowlist rejects figurines/ and PARTIAL.json (it already rejects the entity dirs bots/ and repos/ today), so it fails closed and keeps the previous release. Separately, a partial zip fails the publisher's 900 s clock_skew check because carried-forward bots keep their old manifest exported_at while the top-level EXPORTED_AT is new, even if PARTIAL.json were allowlisted. Ship the publisher change first, then enable figurines/--ship-partial.
 
 ## Nightly agent
 

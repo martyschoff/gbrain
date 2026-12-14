@@ -141,21 +141,25 @@ class LocalSource:
         """Yield ``(rel_path, size)`` for every regular, non-symlink file."""
         if not os.path.isdir(self._root):
             raise SourceError("source root unavailable")
-        for dirpath, dirnames, filenames in os.walk(self._root, followlinks=False):
-            dirnames[:] = [
-                d for d in dirnames
-                if not os.path.islink(os.path.join(dirpath, d))
-            ]
-            for fname in filenames:
-                fpath = os.path.join(dirpath, fname)
-                try:
-                    st = os.lstat(fpath)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                rel = os.path.relpath(fpath, self._root).replace(os.sep, "/")
-                yield rel, st.st_size
+        try:
+            walker = os.walk(self._root, followlinks=False)
+            for dirpath, dirnames, filenames in walker:
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not os.path.islink(os.path.join(dirpath, d))
+                ]
+                for fname in filenames:
+                    fpath = os.path.join(dirpath, fname)
+                    try:
+                        st = os.lstat(fpath)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    rel = os.path.relpath(fpath, self._root).replace(os.sep, "/")
+                    yield rel, st.st_size
+        except OSError:
+            raise SourceError("source root unreadable") from None
 
     def read(self, rel: str) -> bytes:
         """Return the bytes of *rel* inside the root directory."""
@@ -163,8 +167,11 @@ class LocalSource:
         fpath = os.path.realpath(os.path.join(self._root, rel))
         if not fpath.startswith(self._root + os.sep) and fpath != self._root:
             raise SourceError("path escapes root")
-        with open(fpath, "rb") as fh:
-            return fh.read()
+        try:
+            with open(fpath, "rb") as fh:
+                return fh.read()
+        except OSError:
+            raise SourceError("source file unreadable") from None
 
 
 # ---------------------------------------------------------------------------
@@ -236,10 +243,15 @@ class SmbSource:
                 "-m", self._protocol,
                 "-c", commands,
             ]
-            proc = self._runner(
-                argv, capture_output=True, text=True,
-                timeout=self._timeout,
-            )
+            try:
+                proc = self._runner(
+                    argv, capture_output=True, text=True,
+                    timeout=self._timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise SourceError("smbclient timed out") from None
+            except (OSError, subprocess.SubprocessError):
+                raise SourceError("smbclient unavailable") from None
             output = proc.stdout or ""
             if proc.returncode != 0 or "NT_STATUS" in output:
                 stderr = self._scrub(proc.stderr or "")
@@ -277,8 +289,11 @@ class SmbSource:
             local_path = os.path.join(tmpdir, base)
             commands = f'cd "{cd_path}"; get "{base}" "{local_path}"'
             self._run(commands)
-            with open(local_path, "rb") as fh:
-                return fh.read()
+            try:
+                with open(local_path, "rb") as fh:
+                    return fh.read()
+            except OSError:
+                raise SourceError("downloaded file unreadable") from None
         finally:
             _rmtree(tmpdir)
 
@@ -376,7 +391,8 @@ def build_figurines(
     # Collect and sort candidates for deterministic processing
     try:
         candidates = sorted(source.walk(), key=lambda t: t[0])
-    except SourceError:
+    except (SourceError, OSError, subprocess.TimeoutExpired,
+            subprocess.SubprocessError):
         report["error"] = "source_unavailable"
         return {}, report
 
@@ -426,7 +442,8 @@ def build_figurines(
         # --- read -----------------------------------------------------------
         try:
             raw = source.read(rel)
-        except SourceError:
+        except (SourceError, OSError, subprocess.TimeoutExpired,
+                subprocess.SubprocessError):
             report["error"] = "source_unavailable"
             return {}, report
 

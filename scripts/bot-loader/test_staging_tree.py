@@ -40,14 +40,14 @@ class StagingTreeTest(unittest.TestCase):
 
     def test_begin_moves_leftover_to_partial(self):
         st = StagingTree(self.out_dir)
-        os.makedirs(st.path)
-        with open(os.path.join(st.path, "x"), "w") as f:
+        os.makedirs(os.path.join(st.path, "alpha"))
+        with open(os.path.join(st.path, "alpha", "manifest.json"), "w") as f:
             f.write("data")
         result = st.begin()
         self.assertTrue(result)
         self.assertTrue(os.path.isdir(st.path))
         self.assertTrue(os.path.isdir(self.out_dir + ".partial"))
-        with open(os.path.join(self.out_dir + ".partial", "x")) as f:
+        with open(os.path.join(self.out_dir + ".partial", "alpha", "manifest.json")) as f:
             self.assertEqual(f.read(), "data")
 
     def test_begin_replaces_older_partial(self):
@@ -55,7 +55,9 @@ class StagingTreeTest(unittest.TestCase):
         os.makedirs(self.out_dir + ".partial")
         with open(os.path.join(self.out_dir + ".partial", "old"), "w") as f:
             f.write("old")
-        os.makedirs(st.path)
+        os.makedirs(os.path.join(st.path, "alpha"))
+        with open(os.path.join(st.path, "alpha", "manifest.json"), "w") as f:
+            f.write("data")
         st.begin()
         self.assertFalse(
             os.path.exists(os.path.join(self.out_dir + ".partial", "old"))
