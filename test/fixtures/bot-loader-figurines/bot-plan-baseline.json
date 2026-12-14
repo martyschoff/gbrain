@@ -1,0 +1,398 @@
+[
+  {
+    "account": "account-a",
+    "warnings": [
+      "export account-a/bot-missing: missing notes/gone.md",
+      "export account-a/bot-sha: hash mismatch memory.md",
+      "export account-a/bot-secret: secret rejected memory.md rule=secrets.key_assignment line=4",
+      "export account-a/bot-secret: secret rejected",
+      "export account-a/bot-stale: stale",
+      "export account-a/bot-big: oversized notes/big.md",
+      "export account-a/bot-bad-manifest: bad manifest",
+      "export account-a/bot-no-manifest: missing manifest"
+    ],
+    "active": [
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-missing"
+      },
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-sha"
+      },
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-alpha"
+      },
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-secret"
+      },
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-beta"
+      },
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-stale"
+      },
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-big"
+      },
+      {
+        "source": "account-a",
+        "bot": "account-a/bot-bad-manifest"
+      }
+    ],
+    "bots": [
+      {
+        "summary": {
+          "id": "account-a/bot-missing",
+          "source": "account-a",
+          "scanned": 6,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 1,
+          "secretsSkipped": 0,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": [
+          {
+            "relativePosix": "profile.json",
+            "absolute": "bot-missing/profile.json",
+            "account": "account-a",
+            "botId": "bot-missing",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "297fd30ef787ffae7bf9f9d6179594f7bac36f9088eb49e3910a1cb2e14d8d8b",
+            "byteLength": 36
+          },
+          {
+            "relativePosix": "memory.md",
+            "absolute": "bot-missing/memory.md",
+            "account": "account-a",
+            "botId": "bot-missing",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "323c3f81951258dac3a41d2db2a902631597043718ee9664117141644ebf3af2",
+            "byteLength": 38
+          },
+          {
+            "relativePosix": "routines.md",
+            "absolute": "bot-missing/routines.md",
+            "account": "account-a",
+            "botId": "bot-missing",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e9202e9f5668a8fc72f858972aa91f5188dcd7dea96825ea691283e22f9b6c3",
+            "byteLength": 46
+          },
+          {
+            "relativePosix": "skills/daily.md",
+            "absolute": "bot-missing/skills/daily.md",
+            "account": "account-a",
+            "botId": "bot-missing",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e14e66c272abadff3009b0f29e0ee9a3299746ffecff7bb5d2dd0453fc1864d",
+            "byteLength": 20
+          },
+          {
+            "relativePosix": "notes/scratch.md",
+            "absolute": "bot-missing/notes/scratch.md",
+            "account": "account-a",
+            "botId": "bot-missing",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "d47cd809b55acbb91f27f68180367d0fdf6997acb09692bd2341fc6c4407da8a",
+            "byteLength": 8
+          }
+        ]
+      },
+      {
+        "summary": {
+          "id": "account-a/bot-sha",
+          "source": "account-a",
+          "scanned": 5,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 0,
+          "secretsSkipped": 0,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": []
+      },
+      {
+        "summary": {
+          "id": "account-a/bot-alpha",
+          "source": "account-a",
+          "scanned": 5,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 0,
+          "secretsSkipped": 0,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": [
+          {
+            "relativePosix": "profile.json",
+            "absolute": "bot-alpha/profile.json",
+            "account": "account-a",
+            "botId": "bot-alpha",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "fd2162dc982b5afba3546948e3e5d3eef6c62a62426e4448c02ee4c7102374f2",
+            "byteLength": 34
+          },
+          {
+            "relativePosix": "memory.md",
+            "absolute": "bot-alpha/memory.md",
+            "account": "account-a",
+            "botId": "bot-alpha",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "323c3f81951258dac3a41d2db2a902631597043718ee9664117141644ebf3af2",
+            "byteLength": 38
+          },
+          {
+            "relativePosix": "routines.md",
+            "absolute": "bot-alpha/routines.md",
+            "account": "account-a",
+            "botId": "bot-alpha",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e9202e9f5668a8fc72f858972aa91f5188dcd7dea96825ea691283e22f9b6c3",
+            "byteLength": 46
+          },
+          {
+            "relativePosix": "skills/daily.md",
+            "absolute": "bot-alpha/skills/daily.md",
+            "account": "account-a",
+            "botId": "bot-alpha",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e14e66c272abadff3009b0f29e0ee9a3299746ffecff7bb5d2dd0453fc1864d",
+            "byteLength": 20
+          },
+          {
+            "relativePosix": "notes/scratch.md",
+            "absolute": "bot-alpha/notes/scratch.md",
+            "account": "account-a",
+            "botId": "bot-alpha",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "d47cd809b55acbb91f27f68180367d0fdf6997acb09692bd2341fc6c4407da8a",
+            "byteLength": 8
+          }
+        ]
+      },
+      {
+        "summary": {
+          "id": "account-a/bot-secret",
+          "source": "account-a",
+          "scanned": 5,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 0,
+          "secretsSkipped": 1,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": []
+      },
+      {
+        "summary": {
+          "id": "account-a/bot-beta",
+          "source": "account-a",
+          "scanned": 6,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 0,
+          "secretsSkipped": 0,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": [
+          {
+            "relativePosix": "profile.json",
+            "absolute": "bot-beta/profile.json",
+            "account": "account-a",
+            "botId": "bot-beta",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "1dd0695b80edf074c4719123e8c136d02b15279455e2508b887c127570664b85",
+            "byteLength": 33
+          },
+          {
+            "relativePosix": "memory.md",
+            "absolute": "bot-beta/memory.md",
+            "account": "account-a",
+            "botId": "bot-beta",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "323c3f81951258dac3a41d2db2a902631597043718ee9664117141644ebf3af2",
+            "byteLength": 38
+          },
+          {
+            "relativePosix": "routines.md",
+            "absolute": "bot-beta/routines.md",
+            "account": "account-a",
+            "botId": "bot-beta",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e9202e9f5668a8fc72f858972aa91f5188dcd7dea96825ea691283e22f9b6c3",
+            "byteLength": 46
+          },
+          {
+            "relativePosix": "skills/daily.md",
+            "absolute": "bot-beta/skills/daily.md",
+            "account": "account-a",
+            "botId": "bot-beta",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e14e66c272abadff3009b0f29e0ee9a3299746ffecff7bb5d2dd0453fc1864d",
+            "byteLength": 20
+          },
+          {
+            "relativePosix": "notes/scratch.md",
+            "absolute": "bot-beta/notes/scratch.md",
+            "account": "account-a",
+            "botId": "bot-beta",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "d47cd809b55acbb91f27f68180367d0fdf6997acb09692bd2341fc6c4407da8a",
+            "byteLength": 8
+          },
+          {
+            "relativePosix": "chat_digest.md",
+            "absolute": "bot-beta/chat_digest.md",
+            "account": "account-a",
+            "botId": "bot-beta",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "5f8bd7704ba10cb8231ab9e81582b9644b8f8d0a3ca698d23d8757c2039fcec1",
+            "byteLength": 36
+          }
+        ]
+      },
+      {
+        "summary": {
+          "id": "account-a/bot-stale",
+          "source": "account-a",
+          "scanned": 0,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 0,
+          "secretsSkipped": 0,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": []
+      },
+      {
+        "summary": {
+          "id": "account-a/bot-big",
+          "source": "account-a",
+          "scanned": 6,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 1,
+          "secretsSkipped": 0,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": [
+          {
+            "relativePosix": "profile.json",
+            "absolute": "bot-big/profile.json",
+            "account": "account-a",
+            "botId": "bot-big",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "527e89ee12a9123d43cab77093a75e9f952c5d8fc1ba91ebde6dfadc84443bcc",
+            "byteLength": 32
+          },
+          {
+            "relativePosix": "memory.md",
+            "absolute": "bot-big/memory.md",
+            "account": "account-a",
+            "botId": "bot-big",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "323c3f81951258dac3a41d2db2a902631597043718ee9664117141644ebf3af2",
+            "byteLength": 38
+          },
+          {
+            "relativePosix": "routines.md",
+            "absolute": "bot-big/routines.md",
+            "account": "account-a",
+            "botId": "bot-big",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e9202e9f5668a8fc72f858972aa91f5188dcd7dea96825ea691283e22f9b6c3",
+            "byteLength": 46
+          },
+          {
+            "relativePosix": "skills/daily.md",
+            "absolute": "bot-big/skills/daily.md",
+            "account": "account-a",
+            "botId": "bot-big",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "8e14e66c272abadff3009b0f29e0ee9a3299746ffecff7bb5d2dd0453fc1864d",
+            "byteLength": 20
+          },
+          {
+            "relativePosix": "notes/scratch.md",
+            "absolute": "bot-big/notes/scratch.md",
+            "account": "account-a",
+            "botId": "bot-big",
+            "botName": "Bot A",
+            "source": "account-a",
+            "targetRoot": "pages-a",
+            "bytesSha256": "d47cd809b55acbb91f27f68180367d0fdf6997acb09692bd2341fc6c4407da8a",
+            "byteLength": 8
+          }
+        ]
+      },
+      {
+        "summary": {
+          "id": "account-a/bot-bad-manifest",
+          "source": "account-a",
+          "scanned": 0,
+          "written": 0,
+          "unchanged": 0,
+          "skipped": 0,
+          "secretsSkipped": 0,
+          "redactedHits": 0,
+          "pages": 0
+        },
+        "pages": []
+      }
+    ]
+  }
+]
