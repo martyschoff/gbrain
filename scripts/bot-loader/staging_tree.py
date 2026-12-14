@@ -39,27 +39,20 @@ def _copytree_nosymlink(src: str, dst: str) -> None:
 def _has_finished_bot(staging: str) -> bool:
     """Return True if *staging* contains at least one finished bot folder.
 
-    A finished bot folder is a non-hidden top-level directory that contains a
-    ``manifest.json`` which parses as a JSON object carrying a non-empty string
-    ``bot_id`` key.  Auxiliary manifests (e.g. ``figurines/manifest.json``,
-    which describes designs rather than a bot) do not qualify, so a leftover
-    staging tree holding only such directories is not mistaken for a finished
-    bot and cannot clobber an older ``<out>.partial``.
+    A finished bot folder is a non-hidden top-level directory whose
+    ``manifest.json`` parses as a JSON object carrying a non-empty string
+    ``bot_id`` key.  The decision is made purely on that manifest content,
+    never on the directory name: a real bot legitimately called ``bots``,
+    ``repos`` or ``projects`` is still counted, and auxiliary directories
+    (``bots``, ``machines``, ``models``, ``repos``, ``projects``,
+    ``email``, ``model-usage``, ``public``, entity-page trees, etc.) are
+    not counted simply because they exist -- they have no ``manifest.json``
+    with a ``bot_id``, so they fail the same test.  ``figurines`` is
+    skipped unconditionally as a belt-and-braces measure, since its
+    ``manifest.json`` describes designs rather than a bot and must never
+    make a leftover staging tree look finished (which would let it clobber
+    an older ``<out>.partial``).
     """
-    non_bot_dirs = frozenset(
-        {
-            "figurines",
-            "bots",
-            "machines",
-            "models",
-            "repos",
-            "projects",
-            "email",
-            "model-usage",
-            "public",
-        }
-    )
-
     try:
         entries = os.listdir(staging)
     except OSError:
@@ -68,7 +61,7 @@ def _has_finished_bot(staging: str) -> bool:
     for entry in entries:
         if entry.startswith("."):
             continue
-        if entry in non_bot_dirs:
+        if entry == "figurines":
             continue
         full = os.path.join(staging, entry)
         try:
@@ -81,11 +74,11 @@ def _has_finished_bot(staging: str) -> bool:
                 data = json.load(fh)
         except (OSError, ValueError, TypeError):
             continue
-        if isinstance(data, dict):
-            bot_id = data.get("bot_id")
-            if isinstance(bot_id, str) and bot_id.strip():
-                return True
-
+        if not isinstance(data, dict):
+            continue
+        bot_id = data.get("bot_id")
+        if isinstance(bot_id, str) and bot_id.strip():
+            return True
     return False
 
 
