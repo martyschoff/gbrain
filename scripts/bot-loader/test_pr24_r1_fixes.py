@@ -360,7 +360,7 @@ class TestH1FigurinesUnavailable(Base):
             cwd=HERE, timeout=120, capture_output=True, text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("figurines: source unavailable; previous figurines kept",
+        self.assertIn("figurines: source unavailable; carrying previous figurines",
                       proc.stderr)
         self.assertNotIn("NameError", proc.stderr)
         with open(notes, "r", encoding="utf-8") as fh:
