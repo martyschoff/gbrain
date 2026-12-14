@@ -11,14 +11,17 @@ import { isInside } from './files.ts';
 import type { BotSummary } from './summary.ts';
 import { secretContentMatch, secretNameRule } from './secrets.ts';
 import { sha256 } from './render.ts';
+import { slugFromRelative } from './slug.ts';
 
 const BOT_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 // Account-level folders written by the export (not bots); skipped without a warning.
 const ACCOUNT_LEVEL_DIRS = new Set([
-  'bots', 'machines', 'models', 'routines', 'repos', 'projects', 'public', 'email', 'model-usage', 'summary-cache',
+  'bots', 'machines', 'models', 'routines', 'repos', 'projects', 'public', 'email', 'model-usage', 'summary-cache', 'figurines',
 ]);
 const REQUIRED = ['profile.json', 'memory.md', 'routines.md'];
 const NY_STAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})([+-]\d{2}:\d{2})$/;
+
+export const FIGURINES_DIR = 'figurines';
 
 export interface ExportPage {
   absolute: string;
@@ -275,8 +278,8 @@ function walkBot(root: string): Walk {
   return { files, reason };
 }
 
-function locate(root: string, rel: string): 'ok' | 'symlink' | 'missing' | 'path escape' {
-  const kind = classifyRel(rel);
+function locate(root: string, rel: string, classify: (rel: string) => 'ok' | 'escape' | 'bad' = classifyRel): 'ok' | 'symlink' | 'missing' | 'path escape' {
+  const kind = classify(rel);
   if (kind === 'escape') return 'path escape';
   let current = root;
   const parts = rel.split('/');
@@ -452,6 +455,267 @@ function planBot(root: ExportRootConfig, folder: string, botDir: string, opts: P
   return { planned: { summary, pages }, warnings };
 }
 
+// --- Figurines support ---
+
+const FIGURINES_MANIFEST_KEYS = new Set(['version', 'designs', 'file_count', 'byte_count']);
+const FIGURINES_DESIGN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const FIGURINES_COMPONENT_RE = /^[A-Za-z0-9._ -]{1,100}$/;
+const FIGURINES_EXTENSIONS = new Set(['.md', '.txt', '.json']);
+const FIGURINES_MAX_FILES = 500;
+const FIGURINES_MAX_BYTES = 393216;
+const FIGURINES_MAX_DEPTH = 6;
+
+export function parseFigurinesManifest(raw: Buffer): { ok: true; files: Record<string, { size: number; sha256: string }> } | { ok: false; reason: 'bad manifest' | 'path escape' | 'secret'; rule?: string; line?: number } {
+  const text = raw.toString('utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: 'bad manifest' };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { ok: false, reason: 'bad manifest' };
+  const row = parsed as Record<string, unknown>;
+  if (Object.keys(row).some((key) => !FIGURINES_MANIFEST_KEYS.has(key))) return { ok: false, reason: 'bad manifest' };
+  if (!('version' in row) || !('designs' in row) || !('file_count' in row) || !('byte_count' in row)) return { ok: false, reason: 'bad manifest' };
+  if (row.version !== 1) return { ok: false, reason: 'bad manifest' };
+  if (typeof row.file_count !== 'number' || !Number.isInteger(row.file_count) || row.file_count < 0) return { ok: false, reason: 'bad manifest' };
+  if (typeof row.byte_count !== 'number' || !Number.isInteger(row.byte_count) || row.byte_count < 0) return { ok: false, reason: 'bad manifest' };
+  if (typeof row.designs !== 'object' || row.designs === null || Array.isArray(row.designs)) return { ok: false, reason: 'bad manifest' };
+  const designs = row.designs as Record<string, unknown>;
+  const files: Record<string, { size: number; sha256: string }> = {};
+  let listedCount = 0;
+  let listedBytes = 0;
+  for (const [design, designVal] of Object.entries(designs)) {
+    if (!FIGURINES_DESIGN_RE.test(design)) return { ok: false, reason: 'bad manifest' };
+    if (typeof designVal !== 'object' || designVal === null || Array.isArray(designVal)) return { ok: false, reason: 'bad manifest' };
+    const designObj = designVal as Record<string, unknown>;
+    const designKeys = Object.keys(designObj);
+    if (designKeys.length !== 1 || designKeys[0] !== 'files') return { ok: false, reason: 'bad manifest' };
+    if (typeof designObj.files !== 'object' || designObj.files === null || Array.isArray(designObj.files)) return { ok: false, reason: 'bad manifest' };
+    const filesObj = designObj.files as Record<string, unknown>;
+    for (const [rel, entry] of Object.entries(filesObj)) {
+      // Escape checks
+      if (rel.length === 0 || rel.startsWith('/') || rel.includes('\\') || rel.includes('\0')) return { ok: false, reason: 'path escape' };
+      const parts = rel.split('/');
+      if (parts.some((part) => part === '' || part === '.' || part === '..')) return { ok: false, reason: 'path escape' };
+      // Component regex
+      if (parts.some((part) => !FIGURINES_COMPONENT_RE.test(part))) return { ok: false, reason: 'bad manifest' };
+      // Depth
+      if (parts.length - 1 > FIGURINES_MAX_DEPTH) return { ok: false, reason: 'bad manifest' };
+      // Extension
+      const lastPart = parts[parts.length - 1]!;
+      const dotIdx = lastPart.lastIndexOf('.');
+      if (dotIdx < 0) return { ok: false, reason: 'bad manifest' };
+      const ext = lastPart.slice(dotIdx).toLowerCase();
+      if (!FIGURINES_EXTENSIONS.has(ext)) return { ok: false, reason: 'bad manifest' };
+      // Entry shape
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return { ok: false, reason: 'bad manifest' };
+      const entryObj = entry as Record<string, unknown>;
+      if (Object.keys(entryObj).length !== 2 || !('size' in entryObj) || !('sha256' in entryObj)) return { ok: false, reason: 'bad manifest' };
+      if (typeof entryObj.size !== 'number' || !Number.isInteger(entryObj.size) || entryObj.size < 0) return { ok: false, reason: 'bad manifest' };
+      if (typeof entryObj.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entryObj.sha256)) return { ok: false, reason: 'bad manifest' };
+      const key = `${design}/${rel}`;
+      files[key] = { size: entryObj.size, sha256: entryObj.sha256 };
+      listedCount += 1;
+      listedBytes += entryObj.size;
+    }
+  }
+  // Caps
+  if (listedCount > FIGURINES_MAX_FILES) return { ok: false, reason: 'bad manifest' };
+  if (listedBytes > FIGURINES_MAX_BYTES) return { ok: false, reason: 'bad manifest' };
+  if (row.file_count > FIGURINES_MAX_FILES) return { ok: false, reason: 'bad manifest' };
+  if (row.byte_count > FIGURINES_MAX_BYTES) return { ok: false, reason: 'bad manifest' };
+  // Consistency
+  if (row.file_count < listedCount) return { ok: false, reason: 'bad manifest' };
+  if (row.byte_count < listedBytes) return { ok: false, reason: 'bad manifest' };
+  // Secret check
+  const secret = manifestSecret(text, row, { i: 0 });
+  if (secret) return { ok: false, reason: 'secret', rule: secret.rule, line: secret.line };
+  return { ok: true, files };
+}
+
+function classifyFigurinesRel(rel: string): 'ok' | 'escape' | 'bad' {
+  if (rel.length === 0 || rel.startsWith('/') || rel.includes('\\') || rel.includes('\0')) return 'escape';
+  const parts = rel.split('/');
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) return 'escape';
+  // First component is the design name
+  if (!FIGURINES_DESIGN_RE.test(parts[0]!)) return 'bad';
+  // Remaining components are the rel path
+  const relParts = parts.slice(1);
+  if (relParts.length === 0) return 'bad';
+  if (relParts.some((part) => !FIGURINES_COMPONENT_RE.test(part))) return 'bad';
+  if (relParts.length - 1 > FIGURINES_MAX_DEPTH) return 'bad';
+  const lastPart = relParts[relParts.length - 1]!;
+  const dotIdx = lastPart.lastIndexOf('.');
+  if (dotIdx < 0) return 'bad';
+  const ext = lastPart.slice(dotIdx).toLowerCase();
+  if (!FIGURINES_EXTENSIONS.has(ext)) return 'bad';
+  return 'ok';
+}
+
+export function planFigurines(root: ExportRootConfig, dir: string, opts: PlanOptions): { planned: PlannedBot; warnings: string[] } {
+  const warnings: string[] = [];
+  const summary = emptySummary(root.account, FIGURINES_DIR, root.source);
+  const tag = `${root.account}/${FIGURINES_DIR}`;
+  const manifestPath = join(dir, 'manifest.json');
+  let manifestInfo;
+  try {
+    manifestInfo = lstatSync(manifestPath);
+  } catch {
+    warnings.push(`export ${tag}: bad manifest`);
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  if (manifestInfo.isSymbolicLink() || !manifestInfo.isFile()) {
+    warnings.push(`export ${tag}: ${manifestInfo.isSymbolicLink() ? 'symlink' : 'bad manifest'}`);
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  const first = readNoFollow(manifestPath);
+  if (!first) {
+    warnings.push(`export ${tag}: symlink`);
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  const walked = walkBot(dir);
+  if (walked.reason) {
+    warnings.push(`export ${tag}: ${walked.reason}`);
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  const named = walked.files.find((rel) => nameRule(rel));
+  if (named) {
+    summary.secretsSkipped += 1;
+    warnSecret(warnings, tag, named, { rule: nameRule(named) ?? 'secrets.names' });
+    warnings.push(`export ${tag}: secret rejected`);
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  const parsed = parseFigurinesManifest(first);
+  if (!parsed.ok) {
+    if (parsed.reason === 'secret') {
+      summary.secretsSkipped += 1;
+      warnSecret(warnings, tag, 'manifest.json', { rule: parsed.rule ?? 'secrets.content', line: parsed.line });
+      warnings.push(`export ${tag}: secret rejected`);
+    } else {
+      warnings.push(`export ${tag}: ${parsed.reason}`);
+    }
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  const pages: ExportPage[] = [];
+  const redactNotes: string[] = [];
+  let secret = false;
+  let rejectBot = false;
+  const seenSlugs = new Set<string>();
+  const sortedKeys = Object.keys(parsed.files).sort();
+  for (const key of sortedKeys) {
+    const meta = parsed.files[key]!;
+    summary.scanned += 1;
+    const namedRule = nameRule(key);
+    if (namedRule) {
+      secret = true;
+      summary.secretsSkipped += 1;
+      warnSecret(warnings, tag, key, { rule: namedRule });
+      continue;
+    }
+    const found = locate(dir, key, classifyFigurinesRel);
+    if (found === 'symlink' || found === 'path escape') {
+      warnings.push(`export ${tag}: ${found}`);
+      return { planned: { summary, pages: [] }, warnings };
+    }
+    if (found === 'missing') {
+      summary.skipped += 1;
+      warnings.push(`export ${tag}: missing ${key}`);
+      continue;
+    }
+    const absolute = join(dir, ...key.split('/'));
+    const bytes = readNoFollow(absolute);
+    if (!bytes) {
+      summary.skipped += 1;
+      warnings.push(`export ${tag}: symlink`);
+      return { planned: { summary, pages: [] }, warnings };
+    }
+    const sizeMismatch = bytes.length !== meta.size;
+    const hashMismatch = !sizeMismatch && sha256(bytes) !== meta.sha256;
+    if (sizeMismatch || hashMismatch) {
+      warnings.push(`export ${tag}: ${sizeMismatch ? 'size' : 'hash'} mismatch ${key}`);
+      const raw = bytes.includes(0) ? null : bytes.toString('utf8');
+      if (raw !== null) {
+        const secretHit = secretContentMatch(raw);
+        if (secretHit) {
+          secret = true;
+          summary.secretsSkipped += 1;
+          warnSecret(warnings, tag, key, { rule: secretHit.rule, line: secretHit.line });
+        }
+      }
+      rejectBot = true;
+      continue;
+    }
+    const text = bytes.includes(0) ? null : bytes.toString('utf8');
+    if (text === null) {
+      summary.skipped += 1;
+      warnings.push(`export ${tag}: rejected binary ${key}`);
+      continue;
+    }
+    const secretHit = secretContentMatch(text);
+    if (secretHit) {
+      secret = true;
+      summary.secretsSkipped += 1;
+      warnSecret(warnings, tag, key, { rule: secretHit.rule, line: secretHit.line });
+      continue;
+    }
+    if (bytes.length > opts.maxBytes) {
+      summary.skipped += 1;
+      warnings.push(`export ${tag}: oversized ${key}`);
+      continue;
+    }
+    const redacted = redactExportDenyContent(text);
+    const again = secretContentMatch(redacted.text) ?? deniedContentMatch(redacted.text);
+    if (again) {
+      secret = true;
+      summary.secretsSkipped += 1;
+      warnSecret(warnings, tag, key, { rule: again.rule, line: again.line });
+      continue;
+    }
+    // Slug collision check
+    const mdForm = key.replace(/\.[^.]+$/, '.md');
+    const slug = slugFromRelative(mdForm);
+    if (seenSlugs.has(slug)) {
+      summary.skipped += 1;
+      const safeKey = key.replace(/[\r\n]/g, '?');
+      warnings.push(`export ${tag}: slug collision ${safeKey}`);
+      continue;
+    }
+    seenSlugs.add(slug);
+    const safeKey = key.replace(/[\r\n]/g, '?');
+    for (const hit of redacted.hits) {
+      redactNotes.push(`export ${tag}: redacted ${safeKey} rule=${hit.rule} line=${hit.line} count=${hit.count}`);
+      summary.redactedHits = (summary.redactedHits ?? 0) + hit.count;
+    }
+    pages.push({
+      absolute,
+      relativePosix: key,
+      account: root.account,
+      botId: FIGURINES_DIR,
+      botName: FIGURINES_DIR,
+      source: root.source,
+      targetRoot: root.targetRoot,
+      bytes: redacted.hits.length === 0 ? bytes : Buffer.from(redacted.text, 'utf8'),
+    });
+  }
+  if (secret || rejectBot) {
+    summary.redactedHits = 0;
+    if (secret) warnings.push(`export ${tag}: secret rejected`);
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  warnings.push(...redactNotes);
+  const listedSet = new Set(Object.keys(parsed.files));
+  const unlisted = walked.files.filter((rel) => rel !== 'manifest.json' && !listedSet.has(rel));
+  if (unlisted.length > 0) warnings.push(`export ${tag}: ignored unlisted ${unlisted.length}`);
+  opts.recheck?.(dir);
+  const second = readNoFollow(manifestPath);
+  if (!second || !second.equals(first)) {
+    warnings.push(`export ${tag}: manifest changed`);
+    return { planned: { summary, pages: [] }, warnings };
+  }
+  return { planned: { summary, pages }, warnings };
+}
+
 export function planExportRoots(roots: ExportRootConfig[], opts: PlanOptions): PlannedRoot[] {
   return roots.map((root) => {
     const warnings: string[] = [];
@@ -493,6 +757,13 @@ export function planExportRoots(roots: ExportRootConfig[], opts: PlanOptions): P
         continue;
       }
       if (!botInfo.isDirectory()) continue;
+      if (entry.name === FIGURINES_DIR) {
+        active.push({ source: root.source, bot: `${root.account}/${FIGURINES_DIR}` });
+        const planned = planFigurines(root, botDir, opts);
+        warnings.push(...planned.warnings);
+        bots.push(planned.planned);
+        continue;
+      }
       try {
         lstatSync(join(botDir, 'manifest.json'));
       } catch {
