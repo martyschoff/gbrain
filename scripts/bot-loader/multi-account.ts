@@ -11,12 +11,12 @@ import { isInside } from './files.ts';
 import type { BotSummary } from './summary.ts';
 import { secretContentMatch, secretNameRule } from './secrets.ts';
 import { sha256 } from './render.ts';
-import { slugFromRelative } from './slug.ts';
+import { slugFromRelative, slugifySegment } from './slug.ts';
 
 const BOT_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 // Account-level folders written by the export (not bots); skipped without a warning.
 const ACCOUNT_LEVEL_DIRS = new Set([
-  'bots', 'machines', 'models', 'routines', 'repos', 'projects', 'public', 'email', 'model-usage', 'summary-cache', 'figurines',
+  'bots', 'machines', 'models', 'routines', 'repos', 'projects', 'public', 'email', 'model-usage', 'summary-cache',
 ]);
 const REQUIRED = ['profile.json', 'memory.md', 'routines.md'];
 const NY_STAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})([+-]\d{2}:\d{2})$/;
@@ -465,6 +465,58 @@ const FIGURINES_MAX_FILES = 500;
 const FIGURINES_MAX_BYTES = 393216;
 const FIGURINES_MAX_DEPTH = 6;
 
+// Extension check matching Python os.path.splitext (ignores leading dots).
+function figurinesExtensionOk(name: string): boolean {
+  const stem = name.replace(/^\.+/, '');
+  const dot = stem.lastIndexOf('.');
+  if (dot <= 0) return false;
+  const ext = stem.slice(dot).toLowerCase();
+  return FIGURINES_EXTENSIONS.has(ext);
+}
+
+// Slug segment for a file name, matching run.ts mdRelative + slugFromRelative.
+function figurinesSlugSegment(name: string): string {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  return slugFromRelative(stem + '.md');
+}
+
+// md-form of a figurines key, matching run.ts mdRelative.
+function figurinesMdForm(key: string): string {
+  const slash = key.lastIndexOf('/');
+  const dir = slash >= 0 ? key.slice(0, slash + 1) : '';
+  const name = slash >= 0 ? key.slice(slash + 1) : key;
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  return `${dir}${stem}.md`;
+}
+
+// Name rule for figurines: also checks secretContentMatch per component.
+function figurinesNameRule(rel: string): string | null {
+  for (const part of rel.split('/')) {
+    const rule = secretNameRule(part) ?? deniedNameRule(part);
+    if (rule) return rule;
+    const content = secretContentMatch(part);
+    if (content) return content.rule;
+  }
+  return null;
+}
+
+// Distinguish symlink vs unreadable for warning labels.
+function unreadableReason(absolute: string): 'symlink' | 'unreadable' {
+  try {
+    const info = lstatSync(absolute);
+    return info.isSymbolicLink() ? 'symlink' : 'unreadable';
+  } catch {
+    return 'unreadable';
+  }
+}
+
+// Check if a slug segment is empty or dot-only.
+function isBadSlugSegment(seg: string): boolean {
+  return seg === '' || /^\.+$/.test(seg);
+}
+
 export function parseFigurinesManifest(raw: Buffer): { ok: true; files: Record<string, { size: number; sha256: string }> } | { ok: false; reason: 'bad manifest' | 'path escape' | 'secret'; rule?: string; line?: number } {
   const text = raw.toString('utf8');
   let parsed: unknown;
@@ -487,6 +539,8 @@ export function parseFigurinesManifest(raw: Buffer): { ok: true; files: Record<s
   let listedBytes = 0;
   for (const [design, designVal] of Object.entries(designs)) {
     if (!FIGURINES_DESIGN_RE.test(design)) return { ok: false, reason: 'bad manifest' };
+    // Design slug must not be empty or dot-only
+    if (isBadSlugSegment(slugifySegment(design))) return { ok: false, reason: 'bad manifest' };
     if (typeof designVal !== 'object' || designVal === null || Array.isArray(designVal)) return { ok: false, reason: 'bad manifest' };
     const designObj = designVal as Record<string, unknown>;
     const designKeys = Object.keys(designObj);
@@ -500,14 +554,17 @@ export function parseFigurinesManifest(raw: Buffer): { ok: true; files: Record<s
       if (parts.some((part) => part === '' || part === '.' || part === '..')) return { ok: false, reason: 'path escape' };
       // Component regex
       if (parts.some((part) => !FIGURINES_COMPONENT_RE.test(part))) return { ok: false, reason: 'bad manifest' };
-      // Depth
-      if (parts.length - 1 > FIGURINES_MAX_DEPTH) return { ok: false, reason: 'bad manifest' };
-      // Extension
+      // Directory slug checks (all components except the last)
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (isBadSlugSegment(slugifySegment(parts[i]!))) return { ok: false, reason: 'bad manifest' };
+      }
+      // Last component slug check
       const lastPart = parts[parts.length - 1]!;
-      const dotIdx = lastPart.lastIndexOf('.');
-      if (dotIdx < 0) return { ok: false, reason: 'bad manifest' };
-      const ext = lastPart.slice(dotIdx).toLowerCase();
-      if (!FIGURINES_EXTENSIONS.has(ext)) return { ok: false, reason: 'bad manifest' };
+      if (isBadSlugSegment(figurinesSlugSegment(lastPart))) return { ok: false, reason: 'bad manifest' };
+      // Depth: parts is rel under design; dirs under design = parts.length - 1; max FIGURINES_MAX_DEPTH - 1
+      if (parts.length > FIGURINES_MAX_DEPTH) return { ok: false, reason: 'bad manifest' };
+      // Extension
+      if (!figurinesExtensionOk(lastPart)) return { ok: false, reason: 'bad manifest' };
       // Entry shape
       if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return { ok: false, reason: 'bad manifest' };
       const entryObj = entry as Record<string, unknown>;
@@ -540,16 +597,23 @@ function classifyFigurinesRel(rel: string): 'ok' | 'escape' | 'bad' {
   if (parts.some((part) => part === '' || part === '.' || part === '..')) return 'escape';
   // First component is the design name
   if (!FIGURINES_DESIGN_RE.test(parts[0]!)) return 'bad';
+  // Design slug check
+  if (isBadSlugSegment(slugifySegment(parts[0]!))) return 'bad';
   // Remaining components are the rel path
   const relParts = parts.slice(1);
   if (relParts.length === 0) return 'bad';
   if (relParts.some((part) => !FIGURINES_COMPONENT_RE.test(part))) return 'bad';
-  if (relParts.length - 1 > FIGURINES_MAX_DEPTH) return 'bad';
+  // Directory slug checks (relParts except last)
+  for (let i = 0; i < relParts.length - 1; i++) {
+    if (isBadSlugSegment(slugifySegment(relParts[i]!))) return 'bad';
+  }
+  // Last component slug check
   const lastPart = relParts[relParts.length - 1]!;
-  const dotIdx = lastPart.lastIndexOf('.');
-  if (dotIdx < 0) return 'bad';
-  const ext = lastPart.slice(dotIdx).toLowerCase();
-  if (!FIGURINES_EXTENSIONS.has(ext)) return 'bad';
+  if (isBadSlugSegment(figurinesSlugSegment(lastPart))) return 'bad';
+  // Depth: dirs under design = relParts.length - 1; max FIGURINES_MAX_DEPTH - 1
+  if (relParts.length - 2 > FIGURINES_MAX_DEPTH - 1) return 'bad';
+  // Extension
+  if (!figurinesExtensionOk(lastPart)) return 'bad';
   return 'ok';
 }
 
@@ -571,7 +635,7 @@ export function planFigurines(root: ExportRootConfig, dir: string, opts: PlanOpt
   }
   const first = readNoFollow(manifestPath);
   if (!first) {
-    warnings.push(`export ${tag}: symlink`);
+    warnings.push(`export ${tag}: ${unreadableReason(manifestPath)}`);
     return { planned: { summary, pages: [] }, warnings };
   }
   const walked = walkBot(dir);
@@ -579,10 +643,10 @@ export function planFigurines(root: ExportRootConfig, dir: string, opts: PlanOpt
     warnings.push(`export ${tag}: ${walked.reason}`);
     return { planned: { summary, pages: [] }, warnings };
   }
-  const named = walked.files.find((rel) => nameRule(rel));
+  const named = walked.files.find((rel) => figurinesNameRule(rel));
   if (named) {
     summary.secretsSkipped += 1;
-    warnSecret(warnings, tag, named, { rule: nameRule(named) ?? 'secrets.names' });
+    warnSecret(warnings, tag, named, { rule: figurinesNameRule(named) ?? 'secrets.names' });
     warnings.push(`export ${tag}: secret rejected`);
     return { planned: { summary, pages: [] }, warnings };
   }
@@ -606,7 +670,7 @@ export function planFigurines(root: ExportRootConfig, dir: string, opts: PlanOpt
   for (const key of sortedKeys) {
     const meta = parsed.files[key]!;
     summary.scanned += 1;
-    const namedRule = nameRule(key);
+    const namedRule = figurinesNameRule(key);
     if (namedRule) {
       secret = true;
       summary.secretsSkipped += 1;
@@ -627,7 +691,7 @@ export function planFigurines(root: ExportRootConfig, dir: string, opts: PlanOpt
     const bytes = readNoFollow(absolute);
     if (!bytes) {
       summary.skipped += 1;
-      warnings.push(`export ${tag}: symlink`);
+      warnings.push(`export ${tag}: ${unreadableReason(absolute)}`);
       return { planned: { summary, pages: [] }, warnings };
     }
     const sizeMismatch = bytes.length !== meta.size;
@@ -645,6 +709,16 @@ export function planFigurines(root: ExportRootConfig, dir: string, opts: PlanOpt
       }
       rejectBot = true;
       continue;
+    }
+    // Invalid UTF-8 check (after NUL check)
+    if (!bytes.includes(0)) {
+      try {
+        new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch {
+        summary.skipped += 1;
+        warnings.push(`export ${tag}: rejected invalid utf-8 ${key}`);
+        continue;
+      }
     }
     const text = bytes.includes(0) ? null : bytes.toString('utf8');
     if (text === null) {
@@ -672,8 +746,8 @@ export function planFigurines(root: ExportRootConfig, dir: string, opts: PlanOpt
       warnSecret(warnings, tag, key, { rule: again.rule, line: again.line });
       continue;
     }
-    // Slug collision check
-    const mdForm = key.replace(/\.[^.]+$/, '.md');
+    // Slug collision check using md-form matching run.ts
+    const mdForm = figurinesMdForm(key);
     const slug = slugFromRelative(mdForm);
     if (seenSlugs.has(slug)) {
       summary.skipped += 1;
