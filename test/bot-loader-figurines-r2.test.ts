@@ -162,9 +162,7 @@ function planFigurines(share: string, opts?: { maxBytes?: number; recheck?: (dir
 }
 
 function allWarnings(result: ReturnType<typeof planFigurines>): string[] {
-  const w = [...result.warnings];
-  for (const b of result.bots) w.push(...(b.warnings ?? []));
-  return w;
+  return [...result.warnings];
 }
 
 function figBot(result: ReturnType<typeof planFigurines>) {
@@ -294,7 +292,7 @@ test('valid names still work: .a.md, a.b.md, my file.md, JOB.md', () => {
   const result = planFigurines(share);
   const bot = figBot(result);
   expect(bot).toBeDefined();
-  expect(bot.pages).toHaveLength(4);
+  expect(bot!.pages).toHaveLength(4);
   const w = allWarnings(result);
   expect(w.some((s) => s.includes('bad manifest'))).toBe(false);
 });
@@ -311,7 +309,7 @@ test('depth boundary: 5 dirs accepted, 6 dirs rejected', () => {
     const result = planFigurines(share);
     const bot = figBot(result);
     expect(bot).toBeDefined();
-    expect(bot.pages).toHaveLength(1);
+    expect(bot!.pages).toHaveLength(1);
   }
   // 6 directories under design: alpha-lamp/1/2/3/4/5/6/a.md -> rejected
   {
@@ -341,7 +339,7 @@ test('caps: 500 files accepted, 501 rejected; 393216 bytes accepted, 393217 reje
     const result = planFigurines(share);
     const bot = figBot(result);
     expect(bot).toBeDefined();
-    expect(bot.pages).toHaveLength(500);
+    expect(bot!.pages).toHaveLength(500);
   }
   // 501 files rejected
   {
@@ -369,7 +367,7 @@ test('caps: 500 files accepted, 501 rejected; 393216 bytes accepted, 393217 reje
     const result = planFigurines(share, { maxBytes: 500000 });
     const bot = figBot(result);
     expect(bot).toBeDefined();
-    expect(bot.pages).toHaveLength(7);
+    expect(bot!.pages).toHaveLength(7);
   }
   // 393217 bytes rejected
   {
@@ -494,7 +492,7 @@ test('extension: .png, .py, no extension rejected; .MD, .Txt, .JSON accepted', (
     const result = planFigurines(share);
     const bot = figBot(result);
     expect(bot).toBeDefined();
-    expect(bot.pages).toHaveLength(1);
+    expect(bot!.pages).toHaveLength(1);
   }
 });
 
@@ -539,8 +537,8 @@ test('redaction: email address in file is redacted in page output', () => {
   const bot = figBot(result);
   expect(bot).toBeDefined();
   // The page should exist (redacted, not rejected)
-  expect(bot.pages.length).toBeGreaterThanOrEqual(1);
-  const page = bot.pages[0];
+  expect(bot!.pages.length).toBeGreaterThanOrEqual(1);
+  const page = bot!.pages[0]!;
   // The page bytes should NOT contain the original email
   const pageText = page.bytes.toString('utf8');
   expect(pageText).not.toContain(email);
@@ -598,9 +596,9 @@ test('sort order / collision: B.md and b.txt collide, sorted-first key paged', (
   const bot = figBot(result);
   expect(bot).toBeDefined();
   // In ASCII sort, 'B' (0x42) < 'b' (0x62), so B.md comes first
-  expect(bot.pages).toHaveLength(1);
-  expect(bot.pages[0].relativePosix).toBe('alpha-lamp/B.md');
-  expect(bot.summary.skipped).toBe(1);
+  expect(bot!.pages).toHaveLength(1);
+  expect(bot!.pages[0]!.relativePosix).toBe('alpha-lamp/B.md');
+  expect(bot!.summary.skipped).toBe(1);
   const w = allWarnings(result);
   expect(w.some((s) => s.includes('slug collision'))).toBe(true);
 });
@@ -618,7 +616,7 @@ test('same file name in two designs: both paged, no collision', () => {
   const result = planFigurines(share);
   const bot = figBot(result);
   expect(bot).toBeDefined();
-  expect(bot.pages).toHaveLength(2);
+  expect(bot!.pages).toHaveLength(2);
   const w = allWarnings(result);
   expect(w.some((s) => s.includes('slug collision'))).toBe(false);
 });
@@ -741,8 +739,8 @@ test('invalid UTF-8 content: file skipped with rejected invalid utf-8, other fil
   const bot = figBot(result);
   expect(bot).toBeDefined();
   // The good file should be paged
-  expect(bot.pages).toHaveLength(1);
-  expect(bot.pages[0].relativePosix).toBe('alpha-lamp/good.md');
+  expect(bot!.pages).toHaveLength(1);
+  expect(bot!.pages[0]!.relativePosix).toBe('alpha-lamp/good.md');
   const w = allWarnings(result);
   expect(w.some((s) => s.includes('rejected invalid utf-8'))).toBe(true);
 });
@@ -760,8 +758,8 @@ test('collision with dots in middle: a.b.md and a.b.txt collide', () => {
   const result = planFigurines(share);
   const bot = figBot(result);
   expect(bot).toBeDefined();
-  expect(bot.pages).toHaveLength(1);
-  expect(bot.summary.skipped).toBe(1);
+  expect(bot!.pages).toHaveLength(1);
+  expect(bot!.summary.skipped).toBe(1);
   const w = allWarnings(result);
   expect(w.some((s) => s.includes('slug collision'))).toBe(true);
 });

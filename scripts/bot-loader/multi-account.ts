@@ -591,7 +591,7 @@ export function parseFigurinesManifest(raw: Buffer): { ok: true; files: Record<s
   return { ok: true, files };
 }
 
-function classifyFigurinesRel(rel: string): 'ok' | 'escape' | 'bad' {
+export function classifyFigurinesRel(rel: string): 'ok' | 'escape' | 'bad' {
   if (rel.length === 0 || rel.startsWith('/') || rel.includes('\\') || rel.includes('\0')) return 'escape';
   const parts = rel.split('/');
   if (parts.some((part) => part === '' || part === '.' || part === '..')) return 'escape';
@@ -611,7 +611,7 @@ function classifyFigurinesRel(rel: string): 'ok' | 'escape' | 'bad' {
   const lastPart = relParts[relParts.length - 1]!;
   if (isBadSlugSegment(figurinesSlugSegment(lastPart))) return 'bad';
   // Depth: dirs under design = relParts.length - 1; max FIGURINES_MAX_DEPTH - 1
-  if (relParts.length - 2 > FIGURINES_MAX_DEPTH - 1) return 'bad';
+  if (relParts.length - 1 > FIGURINES_MAX_DEPTH - 1) return 'bad';
   // Extension
   if (!figurinesExtensionOk(lastPart)) return 'bad';
   return 'ok';
