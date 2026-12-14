@@ -461,21 +461,100 @@ def build_public(cfg):
 
 
 def carry_figurines(out_dir):
+    """Carry previous figurines forward, dropping unreadable ones.
+
+    Returns a dict mapping paths relative to *out_dir* to file contents.
+    Unreadable files are skipped and the fact that the carried tree is
+    incomplete is reported on stderr.  The carried
+    ``figurines/manifest.json`` is rewritten so that it lists only the
+    files that were actually kept; if it cannot be read or is not valid
+    JSON it is dropped from the result.  Never raises.
+    """
     result = {}
     fig_dir = os.path.join(out_dir, "figurines")
     if not os.path.isdir(fig_dir):
         return result
-    for dirpath, _dirnames, filenames in os.walk(fig_dir, onerror=lambda e: None):
+
+    skipped = 0
+    walk_failed = False
+
+    def _onerror(_exc):
+        nonlocal walk_failed
+        walk_failed = True
+
+    for dirpath, _dirnames, filenames in os.walk(fig_dir, onerror=_onerror):
         for fname in filenames:
             full = os.path.join(dirpath, fname)
-            if os.path.islink(full):
-                continue
-            rel = os.path.relpath(full, out_dir)
             try:
+                if os.path.islink(full):
+                    continue
                 with open(full, "rb") as fh:
-                    result[rel] = fh.read()
+                    blob = fh.read()
             except OSError:
+                skipped += 1
                 continue
+            result[os.path.relpath(full, out_dir)] = blob
+
+    manifest_key = "figurines/manifest.json"
+    if (skipped or walk_failed) and manifest_key in result:
+        try:
+            manifest = json.loads(result[manifest_key].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            manifest = None
+        if not isinstance(manifest, dict):
+            del result[manifest_key]
+        else:
+            designs = manifest.get("designs")
+            if isinstance(designs, dict):
+                kept_designs = {}
+                file_count = 0
+                byte_count = 0
+                for design, entry in designs.items():
+                    files = entry.get("files") if isinstance(entry, dict) else None
+                    if not isinstance(files, dict):
+                        continue
+                    kept_files = {}
+                    for rel, meta in files.items():
+                        key = "figurines/" + design + "/" + rel
+                        if key not in result:
+                            key = "figurines/" + rel
+                        if key not in result:
+                            continue
+                        size = len(result[key])
+                        kept_files[rel] = (
+                            meta if isinstance(meta, dict) else {"size": size}
+                        )
+                        file_count += 1
+                        byte_count += size
+                    if kept_files:
+                        kept_designs[design] = {"files": kept_files}
+                new_manifest = dict(manifest)
+                new_manifest["designs"] = kept_designs
+                new_manifest["file_count"] = file_count
+                new_manifest["byte_count"] = byte_count
+                try:
+                    result[manifest_key] = (
+                        json.dumps(new_manifest, indent=2, sort_keys=True)
+                        + "\n"
+                    ).encode("utf-8")
+                except (TypeError, ValueError):
+                    del result[manifest_key]
+
+    if walk_failed and not result:
+        sys.stderr.write(
+            "figurines: previous figurines directory unreadable; "
+            "nothing carried (unavailable)\n"
+        )
+    elif walk_failed and result:
+        sys.stderr.write(
+            "figurines: carried %d file(s) but some directories were "
+            "unreadable\n" % len(result)
+        )
+    elif skipped:
+        sys.stderr.write(
+            "figurines: previous figurines incomplete; skipped unreadable: %d\n"
+            % skipped
+        )
     return result
 
 def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_partial=False):
@@ -561,7 +640,7 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_parti
                     except ValueError as error:
                         raise SystemExit("config: figurines: " + str(error))
                     if fig_report.get("error"):
-                        sys.stderr.write("figurines: source unavailable; previous figurines kept\n")
+                        sys.stderr.write("figurines: source unavailable; carrying previous figurines\n")
                         fig_files = carry_figurines(out_dir)
                     figurine_count = len(fig_files)
                     if fig_files:
@@ -590,11 +669,17 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_parti
                         sys.stderr.write("partial publish failed (%s)\n" % type(error).__name__)
                         partial_path = out_dir + ".partial"
                         bak_path = out_dir + ".bak"
-                        if os.path.exists(partial_path):
-                            shutil.rmtree(partial_path)
-                        os.rename(out_dir, partial_path)
-                        if os.path.exists(bak_path):
-                            os.rename(bak_path, out_dir)
+                        try:
+                            if os.path.exists(partial_path):
+                                shutil.rmtree(partial_path)
+                            os.rename(out_dir, partial_path)
+                            if os.path.exists(bak_path):
+                                os.rename(bak_path, out_dir)
+                        except Exception as exc:
+                            sys.stderr.write(
+                                "partial publish rollback failed (%s)\n"
+                                % type(exc).__name__
+                            )
                         _rl("failed", "partial_ship_failed")
                         return "failed"
                     return "shipped"
