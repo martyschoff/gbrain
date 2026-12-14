@@ -206,7 +206,7 @@ class SmbSource:
         self._smbclient = fcfg.get("smbclient", "smbclient")
         self._protocol = fcfg.get("protocol", "SMB3")
         self._timeout = fcfg.get("timeout_s", 60)
-        self._runner = runner
+        self._runner = runner if runner is not None else subprocess.run
         self._environ = environ if environ is not None else os.environ
 
     # -- helpers ------------------------------------------------------------
@@ -308,10 +308,13 @@ class SmbSource:
                 continue
             # Folder header: starts with '\'
             if stripped.startswith("\\"):
-                raw = stripped[1:]
-                if raw and raw.startswith(self._path):
-                    raw = raw[len(self._path):]
-                current_dir = raw.replace("\\", "/").strip("/")
+                raw = stripped[1:].replace("\\", "/").strip("/")
+                norm_path = self._path.replace("\\", "/").strip("/")
+                if norm_path and raw.startswith(norm_path):
+                    remainder = raw[len(norm_path):]
+                    if remainder == "" or remainder.startswith("/"):
+                        raw = remainder
+                current_dir = raw.strip("/")
                 continue
             # Totals line
             if "blocks of size" in stripped:
