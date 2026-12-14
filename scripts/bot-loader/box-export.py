@@ -21,7 +21,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
+import threading
 import tempfile
 import time
 import zipfile
@@ -37,6 +39,8 @@ import run_log
 import export_v2
 import entity_pages
 import chat_digest
+import figurines_source
+import staging_tree
 import public_sources
 import public_infra
 import email_digest
@@ -455,7 +459,7 @@ def build_public(cfg):
         raise SystemExit("config: public_projects: %s" % error)
 
 
-def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
+def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_partial=False):
     stamp = ny_stamp()
     _start = run_log.now_et()
     def _rl(status, reason="", added=0, updated=0, skipped=0):
@@ -473,6 +477,16 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             if public_report is not None:
                 for line in public_sources.summary_lines(public_report):
                     sys.stdout.write("dry-run " + line + "\n")
+            fcfg = figurines_source.load_config(cfg)
+            if fcfg is not None:
+                try:
+                    _files, _report = figurines_source.build_figurines(fcfg)
+                except ValueError as error:
+                    raise SystemExit("config: figurines: " + str(error))
+                for line in figurines_source.summary_lines(_report):
+                    sys.stdout.write("dry-run " + line + "\n")
+                if _report.get("error"):
+                    sys.stderr.write("figurines: source unavailable; previous figurines kept\n")
             _rl("ok")
             return 0
         now = datetime.now(timezone.utc)
@@ -495,17 +509,75 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             sys.stderr.write("skipped: account lock held\n" if reason == "lock_held" else "skipped: %s\n" % reason)
             _rl("skipped", reason)
             return 5
+        tree = staging_tree.StagingTree(out_dir)
+        prev_handler = None
+        building = [True]
         try:
+            if tree.begin():
+                sys.stderr.write("kept leftover staging from an interrupted run at %s.partial\n" % out_dir)
+            guard = lambda path: scan_tree(path, allow_content_paths=frozenset({VIP_EXPORT_PATH}))
+            if threading.current_thread() is threading.main_thread():
+                prev_handler = signal.getsignal(signal.SIGTERM)
+                def _term_handler(signum, frame):
+                    if building[0]:
+                        raise export_v2.StopReached()
+                signal.signal(signal.SIGTERM, _term_handler)
+            fcfg = figurines_source.load_config(cfg)
+            figurine_count = 0
+            if fcfg is not None:
+                try:
+                    fig_files, fig_report = figurines_source.build_figurines(fcfg)
+                except ValueError as error:
+                    raise SystemExit("config: figurines: " + str(error))
+                if fig_report.get("error"):
+                    sys.stderr.write("figurines: source unavailable; previous figurines kept\n")
+                    fig_files = carry_figurines(out_dir)
+                figurine_count = len(fig_files)
+                if fig_files:
+                    tree.write_files(fig_files)
+            def cb(name, bot_files, meta):
+                files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=bot_files, extra_meta=meta)
+                if files is not None and not missing:
+                    tree.write_bot(name, files)
             try:
                 stop_check = (lambda: datetime.now(timezone.utc) >= stop) if catch_up else None
                 deadline = None
                 if catch_up:
                     deadline = time.monotonic() + max(0.0, (stop - datetime.now(timezone.utc)).total_seconds())
-                v2 = export_v2.build_v2(bots, cfg, out_dir, account, catch_up=catch_up, stop_check=stop_check, deadline=deadline)
+                v2 = export_v2.build_v2(bots, cfg, out_dir, account, catch_up=catch_up, stop_check=stop_check, deadline=deadline, on_bot_done=cb)
             except export_v2.StopReached:
-                sys.stderr.write("stopped: hard stop reached; previous tree kept; publish skipped\n")
+                building[0] = False
+                if ship_partial:
+                    summary = tree.ship_partial("stop_reached", stamp, account, guard=guard, expected_bots=list(bots))
+                    if summary is not None:
+                        zip_path = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "gbrain-box-export.zip")
+                        try:
+                            n, size = write_root_zip(out_dir, zip_path)
+                            sys.stdout.write("zip entries=%d bytes=%d\n" % (n, size))
+                        except Exception as error:
+                            sys.stderr.write("zip: failed to write gbrain-box-export.zip (%s)\n" % type(error).__name__)
+                        sys.stderr.write("stopped: hard stop reached; partial tree published (%d of %d bots)\n" % (len(summary["completed"]), len(bots)))
+                        _rl("stopped", "partial_shipped")
+                        return 6
+                kept = tree.keep_unshipped()
+                completed_count = len(tree.completed)
+                msg = "stopped: hard stop reached; previous tree kept; publish skipped"
+                if kept is not None:
+                    msg += " (%d finished bots kept unpublished; rerun with --ship-partial to publish them)" % completed_count
+                sys.stderr.write(msg + "\n")
                 _rl("stopped", "stop_reached")
                 return 6
+            except Exception:
+                building[0] = False
+                if tree.completed and ship_partial:
+                    try:
+                        tree.ship_partial("exception", stamp, account, guard=guard, expected_bots=list(bots))
+                    except Exception:
+                        pass
+                elif tree.completed:
+                    tree.keep_unshipped()
+                raise
+            building[0] = False
             built = []
             for name in bots:
                 files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=v2.bot_files.get(name), extra_meta=v2.bot_meta.get(name))
@@ -515,114 +587,79 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             public_files, public_report = build_public(cfg)
             parent = os.path.dirname(os.path.abspath(out_dir)) or "."
             os.makedirs(parent, exist_ok=True)
-            staging = tempfile.mkdtemp(prefix=".box-export.", dir=parent)
-            try:
-                for name, files, _copied, _secrets, _dropped, missing in built:
-                    if missing or files is None:
-                        continue
-                    for rel, payload in files.items():
-                        dest = os.path.join(staging, name, *rel.split("/"))
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        with open(dest, "wb") as handle:
-                            handle.write(payload)
-                # account-level files
-                account_files = []
-                for rel, payload in v2.account_files.items():
-                    # line-drop account files once more
-                    if not rel.endswith((".md", ".csv")):
-                        account_files.append(rel)
-                        continue
-                    text, lines = apply_line_drop(payload.decode("utf-8"))
-                    if len(lines) > 0:
-                        v2.account_files[rel] = text.encode("utf-8")
+            for name, files, _copied, _secrets, _dropped, missing in built:
+                if missing or files is None:
+                    continue
+                tree.write_bot(name, files)
+            account_files = []
+            for rel, payload in v2.account_files.items():
+                if not rel.endswith((".md", ".csv")):
                     account_files.append(rel)
-                # zip cap check
-                all_files = {}
-                for name, files, _copied, _secrets, _dropped, missing in built:
-                    if missing or files is None:
-                        continue
-                    for rel, payload in files.items():
-                        all_files[name + "/" + rel] = payload
-                for rel, payload in v2.account_files.items():
-                    all_files[rel] = payload
-                for rel, payload in entity_files.items():
-                    all_files[rel] = payload
-                for rel, payload in public_files.items():
-                    all_files[rel] = payload
-                zip_size = export_v2.zip_size(all_files)
-                if zip_size > export_v2.ZIP_CAP and "email/email-index.csv" in all_files:
-                    # parse and trim email index
-                    try:
-                        text = all_files["email/email-index.csv"].decode("utf-8")
-                        rows = list(csv.DictReader(io.StringIO(text)))
-                        today_yyyy_mm_dd = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
-                        trimmed_rows = email_digest.trim_rows(rows, today_yyyy_mm_dd)
-                        csv_bytes = email_digest.index_csv(trimmed_rows)
-                        all_files["email/email-index.csv"] = csv_bytes
-                        # store back the trimmed bytes into v2.account_files
-                        v2.account_files["email/email-index.csv"] = csv_bytes
-                        zip_size = export_v2.zip_size(all_files)
-                    except Exception:
-                        pass
-                if zip_size > export_v2.ZIP_CAP:
-                    sys.stderr.write("oversize: export zip would exceed %d bytes; publisher will refuse\n" % export_v2.ZIP_CAP)
-                # stage account files
-                for rel, payload in v2.account_files.items():
-                    dest = os.path.join(staging, rel)
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    with open(dest, "wb") as handle:
-                        handle.write(payload)
-                # stage entity files
-                for rel, payload in entity_files.items():
-                    dest = os.path.join(staging, *rel.split("/"))
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    with open(dest, "wb") as handle:
-                        handle.write(payload)
-                # stage public project files
-                for rel, payload in public_files.items():
-                    dest = os.path.join(staging, *rel.split("/"))
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    with open(dest, "wb") as handle:
-                        handle.write(payload)
-                with open(os.path.join(staging, "EXPORTED_AT"), "w", encoding="utf-8") as handle:
-                    handle.write(stamp + "\n")
-                # check for secret hits
-                # the one approved exception: addresses may appear only in email/vip-senders.json
-                hits = scan_tree(staging, allow_content_paths=frozenset({VIP_EXPORT_PATH}))
-                if hits:
-                    sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
-                    _rl("failed", "secret_guard")
-                    return 7
-                # public pages: host, URL, IP and drive-path rules on the staged tree (fail closed)
-                public_hits = public_infra.scan_tree(os.path.join(staging, "public")) if public_files else []
-                if public_hits:
-                    sys.stderr.write("refusing: infra rule hit in staged public pages (%d files)\n" % len({h[0] for h in public_hits}))
-                    _rl("failed", "public_infra_guard")
-                    return 7
-                # swap
-                backup = out_dir + ".bak"
-                if os.path.isdir(backup):
-                    shutil.rmtree(backup)
-                if os.path.isdir(out_dir):
-                    os.rename(out_dir, backup)
-                os.rename(staging, out_dir)
-                staging = None
-                # write box files
-                for path, payload in v2.box_files.items():
-                    dir_path = os.path.dirname(path)
-                    os.makedirs(dir_path, mode=0o700, exist_ok=True)
-                    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
-                        handle.write(payload)
-                # write zip
-                zip_path = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "gbrain-box-export.zip")
+                    continue
+                text, lines = apply_line_drop(payload.decode("utf-8"))
+                if len(lines) > 0:
+                    v2.account_files[rel] = text.encode("utf-8")
+                account_files.append(rel)
+            all_files = {}
+            for name, files, _copied, _secrets, _dropped, missing in built:
+                if missing or files is None:
+                    continue
+                for rel, payload in files.items():
+                    all_files[name + "/" + rel] = payload
+            for rel, payload in v2.account_files.items():
+                all_files[rel] = payload
+            for rel, payload in entity_files.items():
+                all_files[rel] = payload
+            for rel, payload in public_files.items():
+                all_files[rel] = payload
+            zip_size = export_v2.zip_size(all_files)
+            if zip_size > export_v2.ZIP_CAP and "email/email-index.csv" in all_files:
                 try:
-                    n, size = write_root_zip(out_dir, zip_path)
-                    sys.stdout.write("zip entries=%d bytes=%d\n" % (n, size))
-                except Exception as error:
-                    sys.stderr.write("zip: failed to write gbrain-box-export.zip (%s)\n" % type(error).__name__)
-            finally:
-                if staging and os.path.isdir(staging):
-                    shutil.rmtree(staging)
+                    text = all_files["email/email-index.csv"].decode("utf-8")
+                    rows = list(csv.DictReader(io.StringIO(text)))
+                    today_yyyy_mm_dd = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+                    trimmed_rows = email_digest.trim_rows(rows, today_yyyy_mm_dd)
+                    csv_bytes = email_digest.index_csv(trimmed_rows)
+                    all_files["email/email-index.csv"] = csv_bytes
+                    v2.account_files["email/email-index.csv"] = csv_bytes
+                    zip_size = export_v2.zip_size(all_files)
+                except Exception:
+                    pass
+            if zip_size > export_v2.ZIP_CAP:
+                sys.stderr.write("oversize: export zip would exceed %d bytes; publisher will refuse\n" % export_v2.ZIP_CAP)
+            stage_files = {}
+            for rel, payload in v2.account_files.items():
+                stage_files[rel] = payload
+            for rel, payload in entity_files.items():
+                stage_files[rel] = payload
+            for rel, payload in public_files.items():
+                stage_files[rel] = payload
+            stage_files["EXPORTED_AT"] = (stamp + "\n").encode("utf-8")
+            tree.write_files(stage_files)
+            hits = scan_tree(tree.path, allow_content_paths=frozenset({VIP_EXPORT_PATH}))
+            if hits:
+                sys.stderr.write("refusing: secret rule hit in staged output (%d files)\n" % len(hits))
+                tree.discard()
+                _rl("failed", "secret_guard")
+                return 7
+            public_hits = public_infra.scan_tree(os.path.join(tree.path, "public")) if public_files else []
+            if public_hits:
+                sys.stderr.write("refusing: infra rule hit in staged public pages (%d files)\n" % len({h[0] for h in public_hits}))
+                tree.discard()
+                _rl("failed", "public_infra_guard")
+                return 7
+            tree.finalize_full()
+            for path, payload in v2.box_files.items():
+                dir_path = os.path.dirname(path)
+                os.makedirs(dir_path, mode=0o700, exist_ok=True)
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+                    handle.write(payload)
+            zip_path = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "gbrain-box-export.zip")
+            try:
+                n, size = write_root_zip(out_dir, zip_path)
+                sys.stdout.write("zip entries=%d bytes=%d\n" % (n, size))
+            except Exception as error:
+                sys.stderr.write("zip: failed to write gbrain-box-export.zip (%s)\n" % type(error).__name__)
             for name, _files, copied, secrets, dropped, missing in built:
                 missing_note = " missing=1" if missing else ""
                 carried_note = " carried=1" if _files is not None and "manifest.json" in _files and json.loads(_files["manifest.json"].decode("utf-8")).get("carried_forward") else ""
@@ -633,17 +670,23 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False):
             if public_report is not None:
                 for line in public_sources.summary_lines(public_report):
                     sys.stdout.write(line + "\n")
+            if fcfg is not None:
+                for line in figurines_source.summary_lines(fig_report):
+                    sys.stdout.write(line + "\n")
             carried = sum(1 for _n, _f, *_rest in built if _f is not None and "manifest.json" in _f and json.loads(_f["manifest.json"].decode()).get("carried_forward"))
             secrets = sum(s for _n, _f, _c, s, *r in built)
             missing = sum(1 for _n, _f, _c, _s, _d, m in built if m)
             added = len(account_files) + sum((len(_f) if _f else 0) for _n, _f, *_r in built)
             added += len(public_files)
+            added += figurine_count
             dropped_public = len(public_report["dropped"]) if public_report is not None else 0
             _rl("ok", added=added, updated=carried, skipped=secrets + missing + len(v2.stale) + dropped_public)
             return 0
         finally:
+            if prev_handler is not None:
+                signal.signal(signal.SIGTERM, prev_handler)
+            tree.discard()
             run_lock.release(lock)
-
     except Exception:
         _rl("failed", "exception")
         raise
@@ -762,10 +805,13 @@ def main(argv):
     parser.add_argument("--account", help="account tag written into each manifest")
     parser.add_argument("--source", help="feed source id; required with --fail-closed")
     parser.add_argument("--fail-closed", action="store_true", help="write EXPORTED_AT and a tree-level MANIFEST.json instead of per-bot folders")
+    parser.add_argument("--ship-partial", action="store_true", help="if the run stops early (hard stop, SIGTERM, error), publish the finished bots plus carried-forward previous content with a PARTIAL.json marker; without it finished bots are kept unpublished in <out>.partial")
     parser.add_argument("--catch-up", action="store_true", help="one-time catch-up: no 480 s budget; allowed only outside 00:00-03:45 America/New_York with 2.5 h before the 02:45 stop")
     args = parser.parse_args(argv)
     if args.account is None or args.account.strip() == "" or not BOT_SLUG.match(args.account.strip()):
         raise SystemExit("config: --account must be a lowercase slug with no spaces")
+    if args.ship_partial and args.fail_closed:
+        raise SystemExit("config: --ship-partial is not valid with --fail-closed")
     if args.catch_up and args.fail_closed:
         raise SystemExit("config: --catch-up is not valid with --fail-closed")
     bots = load_bots(args.config)
@@ -797,8 +843,24 @@ def main(argv):
         return export_fail_closed(bots, os.path.expanduser(args.out), args.dry_run, args.account.strip(), args.source.strip())
     if args.source is not None:
         raise SystemExit("config: --source is only valid with --fail-closed")
-    return export_tree(bots, os.path.expanduser(args.out), args.dry_run, args.account.strip(), cfg, catch_up=args.catch_up)
+    return export_tree(bots, os.path.expanduser(args.out), args.dry_run, args.account.strip(), cfg, catch_up=args.catch_up, ship_partial=args.ship_partial)
 
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+def carry_figurines(out_dir):
+    result = {}
+    fig_dir = os.path.join(out_dir, "figurines")
+    if not os.path.isdir(fig_dir):
+        return result
+    for dirpath, _dirnames, filenames in os.walk(fig_dir):
+        for fname in filenames:
+            full = os.path.join(dirpath, fname)
+            if os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, out_dir)
+            with open(full, "rb") as fh:
+                result[rel] = fh.read()
+    return result
+
+

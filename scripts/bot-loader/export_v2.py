@@ -213,32 +213,47 @@ def _map_reduce(
     agent_to_bot: Dict[str, str],
     stop_check: Callable[[], bool] | None,
     limit: int | None = None,
+    on_bot_done: Callable[[str, list, list], None] | None = None,
 ) -> Tuple[
     Dict[str, List[Tuple[Any, Any]]],   # project_facts
     Dict[str, List[Tuple[str, Any, Any]]],  # bot_facts keyed by bot name
     List[Any],                           # usage rows from map/reduce
-    Dict[str, dict],                     # slug -> summary (or None)
-    List[str],                           # stale slugs
+    Dict[str, dict | None],                # slug -> summary (or None)
+    List[str],                             # stale slugs
 ]:
     order = [p["slug"] for p in projects] + ["unassigned"]
-    project_facts: Dict[str, List[Tuple[Any, Any]]] = {slug: [] for slug in order}
     bot_facts: Dict[str, List[Tuple[str, Any, Any]]] = {bot: [] for bot in agent_to_bot.values()}
-    usage_rows: List[Any] = []
     slug_summaries: Dict[str, dict | None] = {}
     stale: List[str] = []
 
-    # ---------- MAP ----------
-    for slug in order:
-        slug_messages = [m for m in kept_messages if slug in m["projects"]]
-        if not slug_messages:
-            continue
+    # ---------- MAP (agent-major) ----------
+    # Agent order: agent ids in agent_to_bot insertion order first, then any
+    # other agent ids in order of first appearance in kept_messages.
+    agents_order: List[str] = list(agent_to_bot.keys())
+    seen_agents = set(agents_order)
+    for m in kept_messages:
+        aid = m["agent_id"]
+        if aid not in seen_agents:
+            seen_agents.add(aid)
+            agents_order.append(aid)
 
-        # group by agent
-        groups: Dict[str, List[dict]] = {}
-        for m in slug_messages:
-            groups.setdefault(m["agent_id"], []).append(m)
+    bot_agent_total: Dict[str, int] = {}
+    for aid, bot in agent_to_bot.items():
+        bot_agent_total[bot] = bot_agent_total.get(bot, 0) + 1
+    bot_agent_done: Dict[str, int] = {}
 
-        for agent_id, group in groups.items():
+    # Map results per (slug, agent_id); project_facts/usage_rows are rebuilt
+    # afterwards in the original slug-major order.
+    side: Dict[Tuple[str, str], List[Tuple[List[Any], Any]]] = {}
+
+    for agent_id in agents_order:
+        for slug in order:
+            group = [
+                m for m in kept_messages
+                if m["agent_id"] == agent_id and slug in m["projects"]
+            ]
+            if not group:
+                continue
             group.sort(key=lambda x: (x["timestamp_ms"], x["id"]))
             items = [
                 {
@@ -262,23 +277,43 @@ def _map_reduce(
                     stale.append(slug)
                     continue
                 facts, host_info = res
-                project_facts[slug].extend(facts)
+                side.setdefault((slug, agent_id), []).append(
+                    (
+                        facts,
+                        summary_row(
+                            max(item["date"] for item in chunk),
+                            slug,
+                            "project-summary",
+                            host_info["model"],
+                            host_info["label"],
+                        ),
+                    )
+                )
 
                 if agent_id in agent_to_bot:
                     bot = agent_to_bot[agent_id]
                     for fact in facts:
                         bot_facts[bot].append((slug, fact[0], fact[1]))
 
-                max_date = max(item["date"] for item in chunk)
-                usage_rows.append(
-                    summary_row(
-                        max_date,
-                        slug,
-                        "project-summary",
-                        host_info["model"],
-                        host_info["label"],
-                    )
-                )
+        # An agent that belongs to a bot is done once all its slugs are mapped.
+        if on_bot_done is not None and agent_id in agent_to_bot:
+            bot = agent_to_bot[agent_id]
+            bot_agent_done[bot] = bot_agent_done.get(bot, 0) + 1
+            if bot_agent_done[bot] == bot_agent_total[bot]:
+                on_bot_done(bot, list(bot_facts[bot]), sorted(set(stale)))
+
+    # ---------- rebuild project_facts / usage_rows in the original order ----------
+    project_facts: Dict[str, List[Tuple[Any, Any]]] = {slug: [] for slug in order}
+    usage_rows: List[Any] = []
+    for slug in order:
+        groups_order: List[str] = []
+        for m in kept_messages:
+            if slug in m["projects"] and m["agent_id"] not in groups_order:
+                groups_order.append(m["agent_id"])
+        for agent_id in groups_order:
+            for facts, row in side.get((slug, agent_id), []):
+                project_facts[slug].extend(facts)
+                usage_rows.append(row)
 
     # ---------- REDUCE ----------
     for slug in order:
@@ -462,6 +497,46 @@ def _usage_and_projects(
     return usage, stale_slugs
 
 
+def bot_digest_one(
+    bot_name: str,
+    facts: List[Tuple[str, Any, Any]],
+    failed: List[str],
+    db_ok: bool,
+    prev: dict,
+    watermark: int,
+) -> Tuple[dict, dict]:
+    """Render the chat digest for ONE bot.
+
+    Returns ({"chat_digest.md": bytes}, {"last_timestamp_ms": int,
+    "carried_forward": bool}).  Pure: no carry-forward side effects.
+    """
+    if not db_ok:
+        if prev["exists"] and prev["digest"] is not None:
+            digest = prev["digest"]
+            carried = True
+            last_ts = prev["last_timestamp_ms"]
+        else:
+            digest = render_bot_digest(bot_name, [], None, "chat index unreadable").encode()
+            carried = False
+            last_ts = prev["last_timestamp_ms"]
+    else:
+        reason = None
+        if not facts:
+            reason = "no kept messages"
+        elif any(slug in failed for slug, _, _ in facts):
+            reason = "summary calls did not finish"
+
+        if reason == "summary calls did not finish" and prev["digest"] is not None:
+            digest = prev["digest"]
+        else:
+            # summary argument is None here; render_bot_digest will handle it
+            digest = render_bot_digest(bot_name, facts, None, reason).encode()
+        carried = False
+        last_ts = watermark
+
+    return {"chat_digest.md": digest}, {"last_timestamp_ms": last_ts, "carried_forward": carried}
+
+
 def _bot_digests(
     bots: dict[str, str],
     out_dir: str,
@@ -491,35 +566,13 @@ def _bot_digests(
 
     for bot_name, bot_dir in bots.items():
         prev = previous_state_fn(out_dir, bot_name)
-
-        if not db_ok:
-            if prev["exists"] and prev["digest"] is not None:
-                digest = prev["digest"]
-                carried = True
-                last_ts = prev["last_timestamp_ms"]
-                _carry_forward()
-            else:
-                digest = render_bot_digest(bot_name, [], None, "chat index unreadable").encode()
-                carried = False
-                last_ts = prev["last_timestamp_ms"]
-        else:
-            facts = bot_facts.get(bot_name, [])
-            reason = None
-            if not facts:
-                reason = "no kept messages"
-            elif any(slug in failed for slug, _, _ in facts):
-                reason = "summary calls did not finish"
-
-            if reason == "summary calls did not finish" and prev["digest"] is not None:
-                digest = prev["digest"]
-            else:
-                # summary argument is None here; render_bot_digest will handle it
-                digest = render_bot_digest(bot_name, facts, None, reason).encode()
-            carried = False
-            last_ts = watermark
-
-        bot_files[bot_name] = {"chat_digest.md": digest}
-        bot_meta[bot_name] = {"last_timestamp_ms": last_ts, "carried_forward": carried}
+        files, meta = bot_digest_one(
+            bot_name, bot_facts.get(bot_name, []), failed, db_ok, prev, watermark
+        )
+        if not db_ok and prev["exists"] and prev["digest"] is not None:
+            _carry_forward()
+        bot_files[bot_name] = files
+        bot_meta[bot_name] = meta
 
     return bot_files, bot_meta
 
@@ -548,6 +601,7 @@ def build_v2(
     client: SummaryClient | None = None,
     now: datetime | None = None,
     log: Callable[[str], None] | None = None,
+    on_bot_done: Callable[[str, dict, dict], None] | None = None,
 ) -> V2Result:
     """Main entry point – orchestrates the export pipeline."""
     if log is None:
@@ -606,6 +660,11 @@ def build_v2(
     # ------------------------------------------------------------------- #
     # Map / Reduce
     # ------------------------------------------------------------------- #
+    def _emit_bot(bot_name: str, facts: list, stale_now: list) -> None:
+        prev = previous_state(out_dir, bot_name)
+        files, meta = bot_digest_one(bot_name, facts, stale_now, True, prev, watermark)
+        on_bot_done(bot_name, files, meta)
+
     project_facts, bot_facts, map_usage, slug_summaries, stale = _map_reduce(
         kept_messages,
         projects,
@@ -615,6 +674,7 @@ def build_v2(
         agent_to_bot,
         stop_check,
         map_limit,
+        _emit_bot if (on_bot_done is not None and db_ok) else None,
     )
 
     # ------------------------------------------------------------------- #
