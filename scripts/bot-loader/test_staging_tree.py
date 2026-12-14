@@ -42,13 +42,13 @@ class StagingTreeTest(unittest.TestCase):
         st = StagingTree(self.out_dir)
         os.makedirs(os.path.join(st.path, "alpha"))
         with open(os.path.join(st.path, "alpha", "manifest.json"), "w") as f:
-            f.write("data")
+            f.write('{"bot_id": "alpha"}')
         result = st.begin()
         self.assertTrue(result)
         self.assertTrue(os.path.isdir(st.path))
         self.assertTrue(os.path.isdir(self.out_dir + ".partial"))
         with open(os.path.join(self.out_dir + ".partial", "alpha", "manifest.json")) as f:
-            self.assertEqual(f.read(), "data")
+            self.assertEqual(f.read(), '{"bot_id": "alpha"}')
 
     def test_begin_replaces_older_partial(self):
         st = StagingTree(self.out_dir)
@@ -57,7 +57,7 @@ class StagingTreeTest(unittest.TestCase):
             f.write("old")
         os.makedirs(os.path.join(st.path, "alpha"))
         with open(os.path.join(st.path, "alpha", "manifest.json"), "w") as f:
-            f.write("data")
+            f.write('{"bot_id": "alpha"}')
         st.begin()
         self.assertFalse(
             os.path.exists(os.path.join(self.out_dir + ".partial", "old"))

@@ -465,14 +465,17 @@ def carry_figurines(out_dir):
     fig_dir = os.path.join(out_dir, "figurines")
     if not os.path.isdir(fig_dir):
         return result
-    for dirpath, _dirnames, filenames in os.walk(fig_dir):
+    for dirpath, _dirnames, filenames in os.walk(fig_dir, onerror=lambda e: None):
         for fname in filenames:
             full = os.path.join(dirpath, fname)
             if os.path.islink(full):
                 continue
             rel = os.path.relpath(full, out_dir)
-            with open(full, "rb") as fh:
-                result[rel] = fh.read()
+            try:
+                with open(full, "rb") as fh:
+                    result[rel] = fh.read()
+            except OSError:
+                continue
     return result
 
 def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_partial=False):
@@ -531,6 +534,9 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_parti
         tree = staging_tree.StagingTree(out_dir)
         prev_handler = None
         building = [True]
+        fcfg = None
+        figurine_count = 0
+        fig_report = None
         try:
             if tree.begin():
                 sys.stderr.write("kept leftover staging from an interrupted run at %s.partial\n" % out_dir)
@@ -547,45 +553,51 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_parti
                             signal.signal(signal.SIGTERM, signal.SIG_DFL)
                             os.kill(os.getpid(), signum)
                 signal.signal(signal.SIGTERM, _term_handler)
-            fcfg = figurines_source.load_config(cfg)
-            figurine_count = 0
-            if fcfg is not None:
-                try:
-                    fig_files, fig_report = figurines_source.build_figurines(fcfg)
-                except ValueError as error:
-                    raise SystemExit("config: figurines: " + str(error))
-                if fig_report.get("error"):
-                    sys.stderr.write("figurines: source unavailable; previous figurines kept\n")
-                    fig_files = carry_figurines(out_dir)
-                figurine_count = len(fig_files)
-                if fig_files:
-                    tree.write_files(fig_files)
-            cb_cache = {}
-            def cb(name, bot_files, meta):
-                files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=bot_files, extra_meta=meta)
-                cb_cache[name] = (files, secrets, dropped, missing, bot_files, meta)
-                if files is not None and not missing:
-                    tree.write_bot(name, files)
-            def _ship(reason):
-                try:
-                    summary = tree.ship_partial(reason, stamp, account, guard=guard, expected_bots=list(bots))
-                except Exception as error:
-                    sys.stderr.write("partial publish failed (%s)\n" % type(error).__name__)
-                    _rl("failed", "partial_ship_failed")
-                    return "failed"
-                if summary is None:
-                    return "refused"
-                zip_path = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "gbrain-box-export.zip")
-                try:
-                    n, size = write_root_zip(out_dir, zip_path)
-                    sys.stdout.write("zip entries=%d bytes=%d\n" % (n, size))
-                except Exception as error:
-                    sys.stderr.write("zip: failed to write gbrain-box-export.zip (%s)\n" % type(error).__name__)
-                    sys.stderr.write("partial publish failed (%s)\n" % type(error).__name__)
-                    _rl("failed", "partial_ship_failed")
-                    return "failed"
-                return "shipped"
             try:
+                fcfg = figurines_source.load_config(cfg)
+                if fcfg is not None:
+                    try:
+                        fig_files, fig_report = figurines_source.build_figurines(fcfg)
+                    except ValueError as error:
+                        raise SystemExit("config: figurines: " + str(error))
+                    if fig_report.get("error"):
+                        sys.stderr.write("figurines: source unavailable; previous figurines kept\n")
+                        fig_files = carry_figurines(out_dir)
+                    figurine_count = len(fig_files)
+                    if fig_files:
+                        tree.write_files(fig_files)
+                cb_cache = {}
+                def cb(name, bot_files, meta):
+                    files, secrets, dropped, missing = build_bot(name, bots[name], account, stamp, extra_files=bot_files, extra_meta=meta)
+                    cb_cache[name] = (files, secrets, dropped, missing, bot_files, meta)
+                    if files is not None and not missing:
+                        tree.write_bot(name, files)
+                def _ship(reason):
+                    try:
+                        summary = tree.ship_partial(reason, stamp, account, guard=guard, expected_bots=list(bots))
+                    except Exception as error:
+                        sys.stderr.write("partial publish failed (%s)\n" % type(error).__name__)
+                        _rl("failed", "partial_ship_failed")
+                        return "failed"
+                    if summary is None:
+                        return "refused"
+                    zip_path = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "gbrain-box-export.zip")
+                    try:
+                        n, size = write_root_zip(out_dir, zip_path)
+                        sys.stdout.write("zip entries=%d bytes=%d\n" % (n, size))
+                    except Exception as error:
+                        sys.stderr.write("zip: failed to write gbrain-box-export.zip (%s)\n" % type(error).__name__)
+                        sys.stderr.write("partial publish failed (%s)\n" % type(error).__name__)
+                        partial_path = out_dir + ".partial"
+                        bak_path = out_dir + ".bak"
+                        if os.path.exists(partial_path):
+                            shutil.rmtree(partial_path)
+                        os.rename(out_dir, partial_path)
+                        if os.path.exists(bak_path):
+                            os.rename(bak_path, out_dir)
+                        _rl("failed", "partial_ship_failed")
+                        return "failed"
+                    return "shipped"
                 stop_check = (lambda: datetime.now(timezone.utc) >= stop) if catch_up else None
                 deadline = None
                 if catch_up:
@@ -614,6 +626,8 @@ def export_tree(bots, out_dir, dry_run, account, cfg, catch_up=False, ship_parti
                             msg += " (%d finished bots kept unpublished; partial publish refused: secret rule hit or nothing published)" % completed_count
                     else:
                         msg += " (%d finished bots kept unpublished; rerun with --ship-partial to publish them)" % completed_count
+                elif ship_partial and not tree.completed:
+                    msg += " (partial publish refused: no finished bot)"
                 sys.stderr.write(msg + "\n")
                 _rl("stopped", "stop_reached")
                 return 6

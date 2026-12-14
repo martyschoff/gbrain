@@ -298,7 +298,7 @@ class TestPerBotExport(unittest.TestCase):
     def test_leftover_staging_moved_aside(self):
         stale = os.path.join(self.out + ".staging", "zed")
         os.makedirs(stale)
-        Path(stale, "manifest.json").write_text("{}")
+        Path(stale, "manifest.json").write_text('{"bot_id": "zed"}')
         self.mock_build.side_effect = _fake_build_v2(BOTS)
         rc, err, _ = self._run()
         self.assertEqual(rc, 0)
